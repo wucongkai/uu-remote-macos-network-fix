@@ -1,0 +1,17 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "UU-HDU-Fix",
+  "outputfilename": "UU-HDU-Fix",
+  "frontend:dir": "frontend",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev": "",
+  "assetdir": "frontend",
+  "info": {
+    "companyName": "HDU UU Network Fix",
+    "productName": "UU 连接助手",
+    "productVersion": "0.1.01",
+    "copyright": "MIT License",
+    "comments": "杭州电子科技大学校园网 UU 远程连接修复工具（macOS / Windows）"
+  }
+}

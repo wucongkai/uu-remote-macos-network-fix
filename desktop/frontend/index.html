@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UU 连接助手</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="/wails/ipc.js"></script>
+  <script src="/wails/runtime.js"></script>
+</head>
+<body>
+  <div class="window">
+    <!-- 顶部应用标识 -->
+    <header class="header">
+      <div class="app-icon" aria-hidden="true">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="9.2" stroke="#ffffff" stroke-width="1.75"/>
+          <ellipse cx="12" cy="12" rx="4.6" ry="9.2" stroke="#ffffff" stroke-width="1.65"/>
+          <path d="M3.2 9.2H20.8M3.2 14.8H20.8" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round"/>
+          <path d="M12 2.8V21.2" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="header-text">
+        <h1>UU 连接助手</h1>
+        <p class="subtitle">为杭电校园网提供稳定的本机连接适配</p>
+      </div>
+    </header>
+
+    <!-- 状态信息卡片 -->
+    <section class="status-card">
+      <div class="status-title-row">
+        <span id="statusDot" class="status-dot stopped"></span>
+        <span id="statusHeading" class="status-heading">适配服务已停止</span>
+      </div>
+      <p class="status-desc">通过本机适配连接 UU，TLS 加密与证书校验照常进行。</p>
+      <div class="status-addr-row">
+        <span class="proto-tag">SOCKS5</span>
+        <span id="listenAddr" class="addr-text" title="点击复制代理地址">127.0.0.1 : 17891</span>
+        <button id="copyInlineBtn" class="inline-copy-btn" type="button">复制</button>
+      </div>
+    </section>
+
+    <!-- 主操作按钮行 -->
+    <div class="action-row">
+      <button id="startBtn" class="mac-btn mac-btn-primary" type="button">启动</button>
+      <button id="stopBtn" class="mac-btn" type="button">停止</button>
+      <button id="testBtn" class="mac-btn" type="button">检测连接</button>
+    </div>
+
+    <!-- 登录自启选项 -->
+    <label class="checkbox-row">
+      <input id="loginStartToggle" type="checkbox" />
+      <span>登录时自动启动适配服务</span>
+    </label>
+
+    <!-- 说明 / 检测结果 / 错误提示行 -->
+    <p id="feedbackLine" class="feedback-line">检测只连接 UU 官方服务，不读取账号、验证码或远程桌面。</p>
+
+    <!-- 底部快捷操作 -->
+    <div class="bottom-row">
+      <button id="openUUBtn" class="mac-btn" type="button">打开 UU 远程</button>
+      <button id="guideBtn" class="mac-btn" type="button">使用说明</button>
+    </div>
+
+    <!-- 页脚提示 -->
+    <p class="footer-note">关闭窗口后，已启动的适配服务仍会在后台继续运行（可在菜单栏/托盘重新打开或退出）。</p>
+  </div>
+
+  <!-- 使用说明 & 高级设置弹窗 -->
+  <div id="guideModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guideTitle">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="guideTitle">使用说明与设置</h2>
+        <button id="closeGuideBtn" class="mac-btn mac-btn-sm" type="button">完成</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="sheet-section">
+          <div class="sheet-section-head">
+            <h3>UU 远程代理填写</h3>
+            <button id="copySummaryBtn" class="inline-copy-btn" type="button">复制配置</button>
+          </div>
+          <p class="sheet-hint">打开 UU 远程 → 设置 → 网络代理，填写以下参数并保存：</p>
+          <table class="mini-table">
+            <tbody>
+              <tr>
+                <th>模式</th>
+                <td>手动设置</td>
+              </tr>
+              <tr>
+                <th>类型</th>
+                <td><code>SOCKS5</code></td>
+              </tr>
+              <tr>
+                <th>服务器</th>
+                <td><code>127.0.0.1</code></td>
+              </tr>
+              <tr>
+                <th>端口</th>
+                <td><code id="modalPortText">17891</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="sheet-section">
+          <h3>端口与日志</h3>
+          <div class="port-editor">
+            <label for="portInput">监听端口</label>
+            <input id="portInput" type="number" min="1024" max="65535" value="17891" />
+            <button id="savePortBtn" class="mac-btn mac-btn-sm" type="button">应用</button>
+            <button id="openLogDirBtn" class="mac-btn mac-btn-sm" type="button">打开日志目录</button>
+          </div>
+          <div id="logContainer" class="log-box"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,353 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"sync"
+	"time"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/autostart"
+	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/config"
+	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/logger"
+	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/proxy"
+	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/tray"
+)
+
+// AppState is the full snapshot exposed to the frontend UI.
+type AppState struct {
+	Running       bool   `json:"running"`
+	Port          int    `json:"port"`
+	ListenAddr    string `json:"listenAddr"`
+	ActiveConns   int64  `json:"activeConns"`
+	TotalConns    int64  `json:"totalConns"`
+	AutoStartCore bool   `json:"autoStartCore"`
+	LoginStart    bool   `json:"loginStart"`
+	LogDir        string `json:"logDir"`
+	Platform      string `json:"platform"`
+	LastError     string `json:"lastError"`
+}
+
+// App binds backend proxy control, connectivity testing, logs, and settings to Wails.
+type App struct {
+	ctx       context.Context
+	mu        sync.Mutex
+	cfg       config.Config
+	log       *logger.Logger
+	server    *proxy.Server
+	lastError string
+}
+
+// NewApp initializes the application controller and proxy core.
+func NewApp() *App {
+	cfg := config.Load()
+	logDir := ""
+	if cfgDir, err := config.Dir(); err == nil {
+		logDir = filepath.Join(cfgDir, "logs")
+	}
+	l := logger.New(logDir)
+	srv := proxy.NewServer(l)
+
+	app := &App{
+		cfg:    cfg,
+		log:    l,
+		server: srv,
+	}
+	srv.SetStatsHook(func() {
+		app.emitState()
+	})
+	l.SetListener(func(entry logger.Entry) {
+		app.mu.Lock()
+		ctx := app.ctx
+		app.mu.Unlock()
+		if ctx != nil {
+			runtime.EventsEmit(ctx, "log:entry", entry)
+		}
+	})
+	return app
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
+	a.ctx = ctx
+	autoStartCore := a.cfg.AutoStartCore
+	port := a.cfg.Port
+	a.mu.Unlock()
+
+	tray.Start(tray.Callbacks{
+		OnShow:        a.ShowWindow,
+		OnToggleProxy: a.ToggleProxy,
+		OnQuit:        a.QuitApp,
+	})
+
+	a.log.Info("应用已启动（平台: %s/%s）", goruntime.GOOS, goruntime.GOARCH)
+	if autoStartCore {
+		if err := a.StartProxy(port); err != nil {
+			a.log.Error("自动启动代理失败: %v", err)
+		}
+	}
+	a.emitState()
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	tray.Stop()
+	_ = a.server.Stop()
+}
+
+// ShowWindow restores and focuses the main window from background/tray.
+func (a *App) ShowWindow() {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	tray.Activate()
+	runtime.WindowUnminimise(ctx)
+	runtime.WindowShow(ctx)
+}
+
+// ToggleProxy starts or stops the local proxy from the tray menu.
+func (a *App) ToggleProxy() {
+	if a.server.Stats().Running {
+		_ = a.StopProxy()
+		return
+	}
+	a.mu.Lock()
+	port := a.cfg.Port
+	a.mu.Unlock()
+	if err := a.StartProxy(port); err != nil {
+		a.log.Error("托盘启动代理失败: %v", err)
+	}
+}
+
+// QuitApp terminates the background proxy and exits the application cleanly.
+func (a *App) QuitApp() {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	tray.Stop()
+	if ctx != nil {
+		runtime.Quit(ctx)
+	}
+}
+
+func (a *App) emitState() {
+	state := a.GetState()
+	tray.UpdateStatus(state.Running, state.ListenAddr)
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		runtime.EventsEmit(ctx, "state:changed", state)
+	}
+}
+
+// GetState returns the current proxy state and user settings.
+func (a *App) GetState() AppState {
+	stats := a.server.Stats()
+	a.mu.Lock()
+	cfg := a.cfg
+	lastErr := a.lastError
+	a.mu.Unlock()
+
+	port := cfg.Port
+	if stats.Running && stats.Port > 0 {
+		port = stats.Port
+	}
+	return AppState{
+		Running:       stats.Running,
+		Port:          port,
+		ListenAddr:    fmt.Sprintf("127.0.0.1:%d", port),
+		ActiveConns:   stats.ActiveConns,
+		TotalConns:    stats.TotalConns,
+		AutoStartCore: cfg.AutoStartCore,
+		LoginStart:    autostart.IsEnabled(),
+		LogDir:        a.log.LogDir(),
+		Platform:      goruntime.GOOS,
+		LastError:     lastErr,
+	}
+}
+
+// StartProxy starts the local SOCKS5/HTTP proxy on the specified port.
+func (a *App) StartProxy(port int) error {
+	if port < 1024 || port > 65535 {
+		return fmt.Errorf("端口号必须在 1024 到 65535 之间")
+	}
+
+	a.mu.Lock()
+	a.cfg.Port = port
+	_ = config.Save(a.cfg)
+	a.mu.Unlock()
+
+	if err := a.server.Start(port); err != nil {
+		a.mu.Lock()
+		a.lastError = err.Error()
+		a.mu.Unlock()
+		a.emitState()
+		return err
+	}
+
+	a.mu.Lock()
+	a.lastError = ""
+	a.mu.Unlock()
+	a.emitState()
+	return nil
+}
+
+// StopProxy stops the running proxy server.
+func (a *App) StopProxy() error {
+	err := a.server.Stop()
+	a.mu.Lock()
+	if err != nil {
+		a.lastError = err.Error()
+	} else {
+		a.lastError = ""
+	}
+	a.mu.Unlock()
+	a.emitState()
+	return err
+}
+
+// SavePort updates the configured port and restarts the proxy if it is currently running.
+func (a *App) SavePort(port int) error {
+	if port < 1024 || port > 65535 {
+		return fmt.Errorf("端口号必须在 1024 到 65535 之间")
+	}
+	wasRunning := a.server.Stats().Running
+	if wasRunning {
+		_ = a.server.Stop()
+	}
+
+	a.mu.Lock()
+	a.cfg.Port = port
+	err := config.Save(a.cfg)
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	a.log.Info("已更新监听端口为 %d", port)
+
+	if wasRunning {
+		return a.StartProxy(port)
+	}
+	a.emitState()
+	return nil
+}
+
+// SetAutoStartCore toggles whether the proxy starts automatically when the app launches.
+func (a *App) SetAutoStartCore(enabled bool) error {
+	a.mu.Lock()
+	a.cfg.AutoStartCore = enabled
+	err := config.Save(a.cfg)
+	a.mu.Unlock()
+	if err == nil {
+		a.emitState()
+	}
+	return err
+}
+
+// SetLoginStart toggles OS login auto-start (macOS LaunchAgents / Windows HKCU Run).
+func (a *App) SetLoginStart(enabled bool) error {
+	if err := autostart.Set(enabled); err != nil {
+		a.log.Warn("设置开机自启失败: %v", err)
+		return err
+	}
+	if enabled {
+		a.log.Info("已启用开机自动启动")
+	} else {
+		a.log.Info("已关闭开机自动启动")
+	}
+	a.emitState()
+	return nil
+}
+
+// TestConnectivity probes https://api.nrd.nie.163.com/ through the local SOCKS5 proxy.
+func (a *App) TestConnectivity() proxy.ConnectivityResult {
+	stats := a.server.Stats()
+	if !stats.Running {
+		return proxy.ConnectivityResult{
+			OK:      false,
+			Target:  "https://api.nrd.nie.163.com/",
+			Message: "代理尚未启动，请先点击“启动代理”后再测试。",
+		}
+	}
+
+	a.log.Info("开始通过 127.0.0.1:%d 检测 UU 服务器连通性...", stats.Port)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	res := proxy.TestConnectivity(ctx, stats.Port)
+	if res.OK {
+		a.log.Info("连通性检测通过：%s", res.Message)
+	} else {
+		a.log.Warn("连通性检测失败：%s", res.Message)
+	}
+	return res
+}
+
+// GetLogs returns all buffered log entries.
+func (a *App) GetLogs() []logger.Entry {
+	return a.log.Entries()
+}
+
+// ClearLogs clears the in-memory log buffer displayed in the UI.
+func (a *App) ClearLogs() {
+	a.log.Clear()
+}
+
+// OpenLogDir opens the log folder in Finder (macOS) or Explorer (Windows).
+func (a *App) OpenLogDir() error {
+	dir := a.log.LogDir()
+	if dir == "" {
+		return fmt.Errorf("未配置日志目录")
+	}
+	switch goruntime.GOOS {
+	case "darwin":
+		return exec.Command("open", dir).Start()
+	case "windows":
+		return exec.Command("explorer", dir).Start()
+	default:
+		return exec.Command("xdg-open", dir).Start()
+	}
+}
+
+// OpenUURemote tries to launch the NetEase UU Remote client on macOS or Windows.
+func (a *App) OpenUURemote() error {
+	switch goruntime.GOOS {
+	case "darwin":
+		appNames := []string{"UU远程", "UU 远程", "UU Remote", "GameViewer"}
+		for _, name := range appNames {
+			if err := exec.Command("open", "-a", name).Run(); err == nil {
+				a.log.Info("已打开应用：%s", name)
+				return nil
+			}
+		}
+		return fmt.Errorf("未在“应用程序”中找到 UU 远程，请手动打开")
+	case "windows":
+		candidates := []string{
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Netease", "GameViewer", "GameViewer.exe"),
+			filepath.Join(os.Getenv("ProgramFiles"), "Netease", "GameViewer", "GameViewer.exe"),
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "NetEase", "UU远程", "UURemote.exe"),
+			filepath.Join(os.Getenv("ProgramFiles"), "NetEase", "UU远程", "UURemote.exe"),
+			filepath.Join(os.Getenv("LocalAppData"), "Netease", "GameViewer", "GameViewer.exe"),
+		}
+		for _, p := range candidates {
+			if p != "" {
+				if _, err := os.Stat(p); err == nil {
+					if err := exec.Command(p).Start(); err == nil {
+						a.log.Info("已打开 UU 远程：%s", p)
+						return nil
+					}
+				}
+			}
+		}
+		return fmt.Errorf("未自动检测到 UU 远程安装路径，请从桌面或开始菜单手动打开")
+	default:
+		return fmt.Errorf("请手动打开 UU 远程客户端")
+	}
+}

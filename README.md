@@ -2,7 +2,7 @@
 
 用于解决连接**杭州电子科技大学（HDU）校园网**后无法正常使用 UU 远程的问题，**macOS 和 Windows 均受影响且均适用**。
 
-> 仓库名称中带有 `macos` 是因为最初在 macOS 环境下排查并创建；本脚本仅依赖 Python 3 标准库，macOS 和 Windows 均可直接运行。
+> 仓库名称中带有 `macos` 是因为最初在 macOS 环境下排查并创建；目前同时提供 **macOS / Windows 桌面端（UU 连接助手）** 与跨平台 Python 命令行脚本。
 
 ## 解决的是什么问题
 
@@ -30,7 +30,48 @@ UU 远程
 - 不终止或解密 TLS，不安装证书，不关闭客户端的证书验证。
 - 不修改系统 DNS、系统代理或防火墙。UU 的代理需要在应用内手动设置。
 
-## 运行
+## 使用方式
+
+提供两种使用方式，**推荐直接下载桌面端应用**：
+
+### 方式一：桌面端应用 —— UU 连接助手（推荐，macOS / Windows 开箱即用）
+
+无需安装 Python，直接从本仓库的 [Releases 页面](https://github.com/wucongkai/uu-remote-macos-network-fix/releases) 下载对应平台绿色安装包（当前版本 `v0.1.01`）：
+
+- **macOS（Apple Silicon & Intel 通用）**：下载 `UU-HDU-Fix-macos-universal.dmg`（或 `.zip`），拖入「应用程序」或直接双击运行。
+  > 由于未使用付费 Apple 开发者证书公证，首次打开如提示“无法验证开发者”或“已损坏”，请在终端执行一次：
+  > ```sh
+  > xattr -cr /Applications/UU-HDU-Fix.app
+  > ```
+- **Windows（64 位单文件绿色版）**：下载 `UU-HDU-Fix-windows-amd64.exe` 直接双击运行（或下载 `.zip` 解压后运行）。
+  > 首次运行如弹出 Windows SmartScreen 提示，点击“更多信息 → 仍要运行”即可。
+
+桌面端内置功能：
+- **一键启停与地址复制**：默认监听 `127.0.0.1:17891`（可在“使用说明”中自定义端口），支持一键复制代理地址或配置参数
+- **关闭窗口后台常驻**：点击关闭按钮（×）后窗口隐藏，本机适配服务继续在后台运行；可通过 **macOS 顶部菜单栏图标 / Dock 图标** 或 **Windows 右下角系统托盘图标** 重新打开窗口、切换启停或彻底退出（支持单实例唤起，不会重复启动）
+- **一键检测连接**：直接通过本机 SOCKS5 代理探测 `https://api.nrd.nie.163.com/` 并验证 TLS 证书
+- **登录时自动启动**：支持一键开启/关闭开机自启（macOS 写入 `~/Library/LaunchAgents`，Windows 写入 `HKCU\...\Run`）
+- **快捷操作**：支持一键打开 UU 远程，并在“使用说明”弹窗内查看代理填写步骤、实时日志及打开日志目录
+
+在 UU 远程 → 设置 → 网络代理 中填写：
+
+| 配置项 | 值 |
+| --- | --- |
+| 模式 | 手动设置 |
+| 类型 | SOCKS5 |
+| 服务器 | `127.0.0.1` |
+| 端口 | `17891` |
+
+#### 发布新版本（GitHub Actions 自动构建）
+
+仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
+- 推送代码到 `main` 或发起 PR 时自动运行 Python 与 Go 单元测试，并构建 macOS（Universal）和 Windows（amd64）产物；
+- 推送以 `v` 开头的标签（例如 `git tag v0.1.01 && git push origin v0.1.01`）时，自动打包 `.dmg`、`.zip`、`.exe` 及 `SHA256SUMS.txt` 并发布到 **GitHub Releases**；
+- 也可以在 GitHub Actions 页面手动点击 `Run workflow` 触发构建并下载产物。
+
+---
+
+### 方式二：Python 命令行脚本
 
 需要 Python 3，仅使用标准库，无需 `pip install`，**支持 macOS 和 Windows**。
 
@@ -58,7 +99,6 @@ cd uu-remote-macos-network-fix
 | 类型 | SOCKS5 |
 | 服务器 | `127.0.0.1` |
 | 端口 | `17891` |
-| 用户名、密码 | 留空 |
 
 保存后使用 UU 的代理检测，必要时完全退出并重新打开 UU。终端关闭或按 `Ctrl+C` 会停止脚本。
 
@@ -112,7 +152,7 @@ rm "$HOME/Library/LaunchAgents/local.uuremote.connection-repair.plist"
 
 随后在 UU 内恢复原来的代理模式。本仓库不直接修改 UU 内部配置文件。
 
-**如果已安装“UU 连接助手”应用版，请不要同时启用此 Python 启动项。** 两者使用同一标签和端口。本次修复的电脑后来已迁移至应用版后台核心并启用登录启动；本仓库保留的是最初解决问题的 Python 版本，不包含该应用及其 Swift 源码。
+**如果已使用桌面端“UU 连接助手”并开启了“登录时自动启动适配服务”，请不要同时启用此 Python 启动项**，以免占用同一默认端口（`17891`）。
 
 ## 范围与限制
 
@@ -128,9 +168,11 @@ rm "$HOME/Library/LaunchAgents/local.uuremote.connection-repair.plist"
 
 | 文件 | 用途 |
 | --- | --- |
-| `uu_connection_proxy.py` | 跨平台（macOS / Windows）本地代理脚本 |
+| `desktop/` | Go + Wails 跨平台桌面应用源码（macOS / Windows） |
+| `.github/workflows/release.yml` | GitHub Actions 自动测试、双平台打包与 Release 发布流水线 |
+| `uu_connection_proxy.py` | 跨平台（macOS / Windows）Python 命令行本地代理脚本 |
 | `docs/diagnosis.md` | 最初在 macOS 上的排查现象、对照实验与结论 |
-| `examples/local.uuremote.connection-repair.plist` | macOS 登录自动启动模板（需自行填写路径） |
-| `tests/test_proxy.py` | TLS 字节保持及本机目标拒绝的离线检查 |
+| `examples/local.uuremote.connection-repair.plist` | macOS Python 版登录自动启动模板（需自行填写路径） |
+| `tests/test_proxy.py` | Python 版 TLS 字节保持及本机目标拒绝的离线检查 |
 
 本项目与网易 / UU 官方无关联。

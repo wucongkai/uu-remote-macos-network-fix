@@ -8,3 +8,7 @@ __pycache__/
 .env.*
 original-config/
 original-state.json
+desktop/build/bin/
+desktop/build/darwin/
+desktop/build/windows/
+desktop/frontend/wailsjs/

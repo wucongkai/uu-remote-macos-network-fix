@@ -1,0 +1,147 @@
+name: Build and Release Desktop App
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Run Tests (Python & Go)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python offline tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - name: Run Go proxy tests
+        working-directory: desktop
+        run: go test -v ./internal/...
+
+  build-macos:
+    name: Build macOS (Universal)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+
+      - name: Build macOS Universal App
+        working-directory: desktop
+        run: wails build -clean -platform darwin/universal
+
+      - name: Package macOS DMG and ZIP
+        working-directory: desktop/build/bin
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "UU-HDU-Fix.app" "dist/UU-HDU-Fix-macos-universal.zip"
+          mkdir -p dmg_staging
+          cp -R "UU-HDU-Fix.app" dmg_staging/
+          ln -s /Applications dmg_staging/Applications
+          hdiutil create -volname "UU-HDU-Fix" -srcfolder dmg_staging -ov -format UDZO "dist/UU-HDU-Fix-macos-universal.dmg"
+          rm -rf dmg_staging
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: UU-HDU-Fix-macos
+          path: desktop/build/bin/dist/*
+
+  build-windows:
+    name: Build Windows (amd64)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+
+      - name: Build Windows Executable
+        working-directory: desktop
+        run: wails build -clean -platform windows/amd64
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        working-directory: desktop/build/bin
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "UU-HDU-Fix.exe" "dist/UU-HDU-Fix-windows-amd64.exe"
+          Compress-Archive -Path "UU-HDU-Fix.exe" -DestinationPath "dist/UU-HDU-Fix-windows-amd64.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: UU-HDU-Fix-windows
+          path: desktop/build/bin/dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## UU 连接助手（杭州电子科技大学校园网 UU 远程修复桌面版）
+
+            - **macOS（Apple Silicon & Intel 通用）**：下载 `UU-HDU-Fix-macos-universal.dmg`（或 `.zip`）拖入应用程序或直接双击运行。
+              > 首次打开如提示“无法验证开发者/已损坏”，请在终端执行：`xattr -cr /Applications/UU-HDU-Fix.app`
+            - **Windows（64 位绿色单文件）**：下载 `UU-HDU-Fix-windows-amd64.exe` 直接双击运行（或下载 `.zip` 解压后运行）。
+              > 如弹出 SmartScreen 提示，点击“更多信息 → 仍要运行”即可。
+
+            ### 使用提示
+            - 启动后在 UU 远程设置中配置 SOCKS5 代理 `127.0.0.1:17891`（模式选择“手动设置”）。
+            - 点击窗口关闭按钮（×）后程序会隐藏到后台继续运行，可通过 macOS 顶部菜单栏 / Dock 图标或 Windows 右下角系统托盘重新打开窗口或彻底退出。
+          files: release-assets/*
