@@ -1,14 +1,16 @@
-# UU 远程 macOS 网络连接修复
+# UU 远程连接修复（杭州电子科技大学校园网）
 
-记录一次 UU 远程在特定网络下无法连接服务器的问题，并保存当时实际修复成功的 Python 脚本。
+用于解决连接**杭州电子科技大学（HDU）校园网**后无法正常使用 UU 远程的问题，**macOS 和 Windows 均受影响且均适用**。
+
+> 仓库名称中带有 `macos` 是因为最初在 macOS 环境下排查并创建；本脚本仅依赖 Python 3 标准库，macOS 和 Windows 均可直接运行。
 
 ## 解决的是什么问题
 
-同一个网络下，Windows 电脑可以使用 UU 远程，Mac 提示“无法连接至服务器，请检查网络状态或配置”；Mac 改连手机热点后又能正常使用。Mac 在原网络中使用有线或 Wi-Fi 都曾失败。
+连接杭州电子科技大学校园网（有线或 Wi-Fi）后，**macOS 和 Windows 设备都可能无法正常使用 UU 远程**，客户端提示“无法连接至服务器，请检查网络状态或配置”；改连手机热点等其他网络后则可以正常使用。
 
 排查发现，相关域名的常规 UDP DNS 查询超时，而 TCP DNS 查询可以返回地址；即使直接连接已解析的服务器 IP，正常 TLS 握手仍会超时。保留服务器域名、证书验证及握手内容，仅调整初始 TLS 记录的分段后，HTTPS 连接恢复，UU 随后也恢复正常。
 
-因此，本次修复针对的是 **Mac 与当前网络之间的 DNS / TLS 握手兼容问题**。具体是哪台网络设备或哪条策略导致，尚未确认；不能据此断言运营商封禁或 UU 服务故障。完整记录见 [故障分析](docs/diagnosis.md)。
+因此，本脚本针对的是**杭州电子科技大学校园网环境下的 DNS / TLS 握手兼容问题**（macOS / Windows 通用）。具体由校园网哪台设备或哪条策略触发尚未确认。最初在 macOS 上排查时的完整记录见 [故障分析](docs/diagnosis.md)。
 
 ## 修复方式
 
@@ -30,13 +32,23 @@ UU 远程
 
 ## 运行
 
-需要 Python 3，仅使用标准库，无需 `pip install`。本次在 macOS 的 Python 3.9 环境使用。
+需要 Python 3，仅使用标准库，无需 `pip install`，**支持 macOS 和 Windows**。
 
 ```sh
 git clone https://github.com/wucongkai/uu-remote-macos-network-fix.git
 cd uu-remote-macos-network-fix
-python3 uu_connection_proxy.py
 ```
+
+启动脚本：
+
+- **macOS**：
+  ```sh
+  python3 uu_connection_proxy.py
+  ```
+- **Windows（CMD / PowerShell）**：
+  ```powershell
+  python uu_connection_proxy.py
+  ```
 
 终端出现 `UU connection adapter listening on 127.0.0.1:17891` 后，在 UU 远程的网络代理设置中填写：
 
@@ -50,7 +62,7 @@ python3 uu_connection_proxy.py
 
 保存后使用 UU 的代理检测，必要时完全退出并重新打开 UU。终端关闭或按 `Ctrl+C` 会停止脚本。
 
-可选参数：
+可选参数（Windows 下将 `python3` 替换为 `python`）：
 
 ```sh
 python3 uu_connection_proxy.py --port 17891 --log /absolute/path/connection.log
@@ -70,9 +82,11 @@ curl --proxy socks5h://127.0.0.1:17891 --noproxy '' \
   https://api.nrd.nie.163.com/
 ```
 
+> Windows PowerShell 中请使用 `curl.exe`（并将 `/dev/null` 改为 `NUL`），避免与 PowerShell 内置的 `Invoke-WebRequest` 别名冲突。
+
 使用 `socks5h` 让代理解析域名，避免客户端先走有问题的本地 DNS。`curl` 成功退出且 `TLS_verify=0` 表示本次 TLS 证书验证通过。此根路径曾返回 HTTP `404`，它也能证明 HTTPS 请求已到达服务器；不代表远程桌面会话已经建立。最终仍需在 UU 中验证连接。
 
-离线检查（不需要访问 UU）：
+离线检查（不需要访问 UU，Windows 下将 `python3` 替换为 `python`）：
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -102,21 +116,21 @@ rm "$HOME/Library/LaunchAgents/local.uuremote.connection-repair.plist"
 
 ## 范围与限制
 
-- 此脚本是特定问题的修复记录，其他网络不一定需要或适用。
+- 本脚本主要针对**杭州电子科技大学校园网**下 UU 远程无法连接的问题，其他网络环境不一定需要或适用。
 - 只建立到目标 `443` 端口的 TCP 隧道，不支持 UDP 转发、SOCKS5 UDP ASSOCIATE 或 IPv6 上游解析。
 - 域名请求限定在 `163.com`、`netease.com`、`gameviewer.com`、`126.net`、`127.net` 及其子域。这些后缀范围比 UU 本身更广。
 - SOCKS5 也允许客户端直接请求公开 IP 的 `443` 端口；字面私有/回环地址会被拒绝。因此不能将它理解成严格按 UU 应用身份隔离的代理。
 - 本机代理不需要认证，本机其他进程也可以访问。不要将监听地址改为 `0.0.0.0` 后直接对外暴露。
 - 第三方 TCP DNS 能看到所查询的域名。本仓库不包含实际运行日志、个人设备标识或本机配置备份。
-- 若 UU 官方端点、TLS 行为或网络策略变化，可能需要重新诊断。
+- 若校园网策略、UU 官方端点或 TLS 行为变化，可能需要重新诊断。
 
 ## 文件
 
 | 文件 | 用途 |
 | --- | --- |
-| `uu_connection_proxy.py` | 实际修复时使用的原始 Python 脚本 |
-| `docs/diagnosis.md` | 现象、对照实验、结论及其边界 |
-| `examples/local.uuremote.connection-repair.plist` | 使用者自行填写路径的登录启动模板 |
+| `uu_connection_proxy.py` | 跨平台（macOS / Windows）本地代理脚本 |
+| `docs/diagnosis.md` | 最初在 macOS 上的排查现象、对照实验与结论 |
+| `examples/local.uuremote.connection-repair.plist` | macOS 登录自动启动模板（需自行填写路径） |
 | `tests/test_proxy.py` | TLS 字节保持及本机目标拒绝的离线检查 |
 
 本项目与网易 / UU 官方无关联。
