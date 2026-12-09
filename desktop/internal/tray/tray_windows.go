@@ -5,6 +5,7 @@ package tray
 import (
 	_ "embed"
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/energye/systray"
@@ -35,7 +36,12 @@ func Start(cb Callbacks) {
 	winCallbacks = cb
 	mu.Unlock()
 
-	go systray.Run(onReady, onExit)
+	go func() {
+		// Win32 delivers tray messages to the thread that created its window.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		systray.Run(onReady, onExit)
+	}()
 }
 
 func onReady() {
