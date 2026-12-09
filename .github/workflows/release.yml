@@ -81,31 +81,28 @@ jobs:
   build-windows:
     name: Build Windows (amd64)
     needs: test
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    container: golang:1.26-bookworm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: desktop/go.mod
-          cache-dependency-path: desktop/go.sum
-
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
-
-      - name: Build Windows Executable
-        working-directory: desktop
-        run: wails build -clean -platform windows/amd64
-
-      - name: Package Windows ZIP
-        shell: pwsh
-        working-directory: desktop/build/bin
+      - name: Install packaging tools
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "UU-HDU-Fix.exe" "dist/UU-HDU-Fix-windows-amd64.exe"
-          Compress-Archive -Path "UU-HDU-Fix.exe" -DestinationPath "dist/UU-HDU-Fix-windows-amd64.zip" -Force
+          apt-get update
+          apt-get install -y --no-install-recommends file zip
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+
+      - name: Build and package Windows amd64
+        working-directory: desktop
+        run: |
+          # The static frontend calls Wails directly and needs no generated bindings.
+          "$(go env GOPATH)/bin/wails" build -clean -skipbindings -platform windows/amd64
+          cd build/bin
+          mkdir -p dist
+          file UU-HDU-Fix.exe | grep -E 'PE32\+ executable .*x86-64'
+          cp UU-HDU-Fix.exe dist/UU-HDU-Fix-windows-amd64.exe
+          zip -j dist/UU-HDU-Fix-windows-amd64.zip UU-HDU-Fix.exe
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -118,6 +115,7 @@ jobs:
     needs: [build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    container: node:22-bookworm
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
