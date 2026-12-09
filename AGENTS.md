@@ -61,7 +61,7 @@
   - `tests/test_proxy.py`：Python 版离线单测。
   - `examples/local.uuremote.connection-repair.plist`：macOS Python 版 `launchd` 登录自启模板。
 - **CI/CD（`.github/workflows/release.yml`）**：
-  - `push` 到 `main`、PR 或手动触发时，在 `ubuntu-latest` 运行 Python 与 Go `internal/...` 测试，再分别在 `macos-latest` 和 `windows-latest` 构建 macOS Universal（`.dmg`/`.zip`）与 Windows amd64（`.exe`/`.zip`）产物。
+  - `push` 到 `main`、PR 或手动触发时，在 `ubuntu-latest` 运行 Python 与 Go `internal/...` 测试，再分别在 `macos-latest` 和 Linux Docker 容器中构建 macOS Universal（`.dmg`/`.zip`）与 Windows amd64（`.exe`/`.zip`）产物。
   - 推送 `v*` 标签时自动生成 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 ## 代码库专属规范
