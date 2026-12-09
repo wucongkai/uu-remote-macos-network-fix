@@ -9,15 +9,26 @@ extern void goTrayOnQuit(void);
 
 @interface UUTrayController : NSObject
 @property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, strong) NSMenuItem *statusMenuItem;
 @property (nonatomic, strong) NSMenuItem *toggleMenuItem;
 @end
 
 @implementation UUTrayController
 
+- (void)onStatusClick:(NSStatusBarButton *)button {
+    NSEvent *event = NSApp.currentEvent;
+    if (event.type == NSEventTypeRightMouseUp ||
+        (event.modifierFlags & NSEventModifierFlagControl)) {
+        [self.menu popUpMenuPositioningItem:nil
+                                atLocation:NSMakePoint(NSMinX(button.bounds), NSMaxY(button.bounds))
+                                    inView:button];
+        return;
+    }
+    goTrayOnShow();
+}
+
 - (void)onShow:(id)sender {
-    [NSApp unhide:nil];
-    [NSApp activateIgnoringOtherApps:YES];
     goTrayOnShow();
 }
 
@@ -86,7 +97,10 @@ void uuTrayStart(const void *iconBytes, int iconLen) {
         quitItem.target = ctrl;
         [menu addItem:quitItem];
 
-        item.menu = menu;
+        ctrl.menu = menu;
+        item.button.target = ctrl;
+        item.button.action = @selector(onStatusClick:);
+        [item.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
         ctrl.statusItem = item;
         ctrl.statusMenuItem = statusItem;
         ctrl.toggleMenuItem = toggleItem;

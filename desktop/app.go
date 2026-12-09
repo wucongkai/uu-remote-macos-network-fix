@@ -108,7 +108,10 @@ func (a *App) ShowWindow() {
 		return
 	}
 	tray.Activate()
-	runtime.WindowUnminimise(ctx)
+	// On Windows, WindowShow restores and focuses on the Wails UI thread.
+	if goruntime.GOOS != "windows" {
+		runtime.WindowUnminimise(ctx)
+	}
 	runtime.WindowShow(ctx)
 }
 
