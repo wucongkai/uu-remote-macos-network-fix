@@ -27,6 +27,7 @@ type AppState struct {
 	ActiveConns   int64  `json:"activeConns"`
 	TotalConns    int64  `json:"totalConns"`
 	AutoStartCore bool   `json:"autoStartCore"`
+	EnableP2P     bool   `json:"enableP2P"`
 	LoginStart    bool   `json:"loginStart"`
 	LogDir        string `json:"logDir"`
 	Platform      string `json:"platform"`
@@ -52,6 +53,7 @@ func NewApp() *App {
 	}
 	l := logger.New(logDir)
 	srv := proxy.NewServer(l)
+	srv.SetEnableP2P(cfg.EnableP2P)
 
 	app := &App{
 		cfg:    cfg,
@@ -170,6 +172,7 @@ func (a *App) GetState() AppState {
 		ActiveConns:   stats.ActiveConns,
 		TotalConns:    stats.TotalConns,
 		AutoStartCore: cfg.AutoStartCore,
+		EnableP2P:     stats.EnableP2P,
 		LoginStart:    autostart.IsEnabled(),
 		LogDir:        a.log.LogDir(),
 		Platform:      goruntime.GOOS,
@@ -253,6 +256,27 @@ func (a *App) SetAutoStartCore(enabled bool) error {
 		a.emitState()
 	}
 	return err
+}
+
+// SetEnableP2P toggles opt-in SOCKS5 UDP / P2P forwarding at runtime and persists the preference.
+func (a *App) SetEnableP2P(enabled bool) error {
+	a.mu.Lock()
+	next := a.cfg
+	next.EnableP2P = enabled
+	if err := config.Save(next); err != nil {
+		a.mu.Unlock()
+		a.log.Warn("保存 SOCKS5 UDP / P2P 模式设置失败: %v", err)
+		return err
+	}
+	a.cfg = next
+	a.server.SetEnableP2P(enabled)
+	a.mu.Unlock()
+	if enabled {
+		a.log.Info("已开启 SOCKS5 UDP / P2P 转发模式（允许 UDP 与局域网/公网 P2P 端口）")
+	} else {
+		a.log.Info("已关闭 SOCKS5 UDP / P2P 转发模式（恢复仅 TCP 443 严格模式）")
+	}
+	return nil
 }
 
 // SetLoginStart toggles OS login auto-start (macOS LaunchAgents / Windows HKCU Run).

@@ -12,6 +12,7 @@
     stopBtn: $('stopBtn'),
     testBtn: $('testBtn'),
     loginStartToggle: $('loginStartToggle'),
+    enableP2PToggle: $('enableP2PToggle'),
     feedbackLine: $('feedbackLine'),
     openUUBtn: $('openUUBtn'),
     guideBtn: $('guideBtn'),
@@ -31,6 +32,7 @@
     port: 17891,
     listenAddr: '127.0.0.1:17891',
     loginStart: false,
+    enableP2P: false,
     lastError: '',
   };
 
@@ -81,6 +83,7 @@
     el.startBtn.disabled = !!state.running;
     el.stopBtn.disabled = !state.running;
     el.loginStartToggle.checked = !!state.loginStart;
+    el.enableP2PToggle.checked = !!state.enableP2P;
 
     if (state.lastError) {
       setFeedback(state.lastError, 'fail');
@@ -173,6 +176,22 @@
     } catch (err) {
       showToast('设置失败：' + err);
       renderState(await app.GetState());
+    }
+  });
+
+  el.enableP2PToggle.addEventListener('change', async () => {
+    const app = backend();
+    if (!app) return;
+    const enabled = el.enableP2PToggle.checked;
+    el.enableP2PToggle.disabled = true;
+    try {
+      await app.SetEnableP2P(enabled);
+      showToast(enabled ? '已开启 SOCKS5 UDP / P2P 转发' : '已关闭 SOCKS5 UDP / P2P 转发');
+    } catch (err) {
+      showToast('设置失败：' + err);
+      renderState(await app.GetState());
+    } finally {
+      el.enableP2PToggle.disabled = false;
     }
   });
 

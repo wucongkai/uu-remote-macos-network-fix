@@ -26,6 +26,20 @@ def skip_name(data,pos):
   if not size:return pos
   pos+=size
 
+RFC1918_NETS=(
+ ipaddress.IPv4Network('10.0.0.0/8'),
+ ipaddress.IPv4Network('172.16.0.0/12'),
+ ipaddress.IPv4Network('192.168.0.0/16'),
+)
+CGNAT_NET=ipaddress.IPv4Network('100.64.0.0/10')
+ENABLE_P2P=False
+UDP_SEND_TARGET=None
+
+def is_p2p_allowed_ip(addr):
+ if addr.version!=4 or addr.is_multicast:return False
+ if addr.is_global:return True
+ return any(addr in net for net in RFC1918_NETS) or (addr in CGNAT_NET)
+
 def filter_global_ipv4(candidates):
  out=[]
  for raw in candidates:
@@ -115,13 +129,14 @@ def resolve(host):
   except (OSError,ValueError,IndexError,struct.error) as e:last=e
  raise OSError('TCP DNS resolution failed') from last
 
-def dial_upstream(host,port):
+def dial_upstream(host,port,enable_p2p=False):
  try:
   addr=ipaddress.ip_address(host)
  except ValueError:
   addr=None
  if addr is not None:
-  if addr.version!=4 or not addr.is_global:raise OSError('IPv6 or non-global upstream is not supported')
+  ok=is_p2p_allowed_ip(addr) if enable_p2p else (addr.version==4 and addr.is_global)
+  if not ok:raise OSError('IPv6 or disallowed upstream IP')
   ip=str(addr)
   return socket.create_connection((ip,port),timeout=3),ip
  deadline=time.monotonic()+12.0
@@ -183,6 +198,37 @@ def dial_upstream(host,port):
 
 def allowed(host):
  return any(host==suffix or host.endswith('.'+suffix) for suffix in ALLOWED_SUFFIXES)
+
+def parse_socks5_udp_packet(pkt):
+ if len(pkt)<10 or pkt[0]!=0 or pkt[1]!=0 or pkt[2]!=0:return None
+ atyp=pkt[3]
+ if atyp==1:
+  host=socket.inet_ntoa(pkt[4:8])
+  port=int.from_bytes(pkt[8:10],'big')
+  return host,port,pkt[10:]
+ if atyp==3:
+  dlen=pkt[4]
+  if dlen==0 or len(pkt)<5+dlen+2:return None
+  try:host=pkt[5:5+dlen].decode('ascii').lower().rstrip('.')
+  except UnicodeError:return None
+  port=int.from_bytes(pkt[5+dlen:7+dlen],'big')
+  return host,port,pkt[7+dlen:]
+ return None
+
+def build_socks5_udp_packet(ip_str,port,payload):
+ return b'\x00\x00\x00\x01'+socket.inet_aton(ip_str)+port.to_bytes(2,'big')+payload
+
+def resolve_udp_dest(host):
+ try:
+  addr=ipaddress.ip_address(host)
+  return str(addr) if is_p2p_allowed_ip(addr) else None
+ except ValueError:
+  if not allowed(host):return None
+  try:ips=filter_global_ipv4(resolve(host))
+  except OSError:
+   try:ips=filter_global_ipv4(resolve_system(host,timeout=2.0))
+   except OSError:return None
+  return ips[0] if ips else None
 
 def forward_initial(client,upstream,host):
  # Only the framing of the plaintext ClientHello record changes. The TLS
@@ -277,31 +323,85 @@ class Handler(socketserver.StreamRequestHandler):
    else:raise ValueError('invalid SOCKS address type')
    port=int.from_bytes(recv_exact(self.connection,2),'big')
    logging.info('client protocol=SOCKS5 host=%s port=%d',host,port)
-   try:ip=ipaddress.ip_address(host);permitted=ip.is_global
-   except ValueError:permitted=allowed(host)
-   if version!=5 or command!=1 or not permitted or port!=443:
+   p2p=getattr(self.server,'enable_p2p',ENABLE_P2P)
+   if version!=5:
     self.connection.sendall(b'\x05\x02\x00\x01'+b'\0'*6);return
-   upstream,ip=dial_upstream(host,port)
+   if command==3:
+    if not p2p:
+     logging.warning('denied SOCKS5 UDP ASSOCIATE (P2P mode disabled)')
+     self.connection.sendall(b'\x05\x02\x00\x01'+b'\0'*6);return
+    self.handle_socks5_udp_associate();return
+   try:
+    ip_obj=ipaddress.ip_address(host)
+    permitted=(is_p2p_allowed_ip(ip_obj) and 1<=port<=65535) if p2p else (ip_obj.version==4 and ip_obj.is_global and port==443)
+   except ValueError:
+    permitted=allowed(host) and port==443
+   if command!=1 or not permitted:
+    self.connection.sendall(b'\x05\x02\x00\x01'+b'\0'*6);return
+   upstream,ip=dial_upstream(host,port,enable_p2p=p2p)
    self.connection.sendall(b'\x05\x00\x00\x01'+b'\0'*6)
-   forward_initial(self.connection,upstream,host)
-   logging.info('connected SOCKS5 host=%s ip=%s',host,ip)
+   if port==443:
+    forward_initial(self.connection,upstream,host)
+   logging.info('connected SOCKS5 host=%s ip=%s port=%d',host,ip,port)
    relay(self.connection,upstream)
   except (OSError,ValueError,UnicodeError) as e:
    logging.warning('failed SOCKS5 host=%s error=%s',host,type(e).__name__)
   finally:
    if upstream:upstream.close()
+ def handle_socks5_udp_associate(self):
+  local_udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+  remote_udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+  try:
+   local_udp.bind(('127.0.0.1',0))
+   remote_udp.bind(('0.0.0.0',0))
+   bind_port=local_udp.getsockname()[1]
+   self.connection.sendall(b'\x05\x00\x00\x01'+socket.inet_aton('127.0.0.1')+bind_port.to_bytes(2,'big'))
+   self.connection.settimeout(None)
+   logging.info('SOCKS5 UDP ASSOCIATE ready local=127.0.0.1:%d',bind_port)
+   pinned=None
+   while True:
+    ready,_,_=select.select([self.connection,local_udp,remote_udp],[],[],300)
+    if not ready:return
+    if self.connection in ready:
+     if not self.connection.recv(1024):return
+    if local_udp in ready:
+     try:data,src=local_udp.recvfrom(65535)
+     except OSError:continue
+     if src[0]!='127.0.0.1':continue
+     if pinned is None:pinned=src
+     elif src!=pinned:continue
+     parsed=parse_socks5_udp_packet(data)
+     if not parsed:continue
+     dst_host,dst_port,payload=parsed
+     if dst_port<=0:continue
+     dst_ip=resolve_udp_dest(dst_host)
+     if not dst_ip:continue
+     target=(dst_ip,dst_port)
+     if UDP_SEND_TARGET is not None:target=UDP_SEND_TARGET(target)
+     try:remote_udp.sendto(payload,target)
+     except OSError:continue
+    if remote_udp in ready:
+     try:data,src=remote_udp.recvfrom(65535)
+     except OSError:continue
+     if pinned is None or len(data)+10>65507:continue
+     try:local_udp.sendto(build_socks5_udp_packet(src[0],src[1],data),pinned)
+     except OSError:continue
+  finally:
+   local_udp.close();remote_udp.close()
  rbufsize=0
 
 class Server(socketserver.ThreadingTCPServer):
  allow_reuse_address=True
  daemon_threads=True
  request_queue_size=64
+ enable_p2p=False
 
 if __name__=='__main__':
- parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=17891);parser.add_argument('--log')
+ parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=17891);parser.add_argument('--log');parser.add_argument('--enable-p2p',action='store_true',help='Enable opt-in SOCKS5 UDP ASSOCIATE and P2P TCP forwarding (disabled by default)')
  args=parser.parse_args()
  handlers=[RotatingFileHandler(args.log,maxBytes=524288,backupCount=2,encoding='utf-8')] if args.log else [logging.StreamHandler()]
  logging.basicConfig(handlers=handlers,level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
  with Server(('127.0.0.1',args.port),Handler) as server:
-  logging.info('UU connection adapter listening on 127.0.0.1:%d',args.port)
+  server.enable_p2p=args.enable_p2p
+  logging.info('UU connection adapter listening on 127.0.0.1:%d (p2p=%s)',args.port,args.enable_p2p)
   server.serve_forever()

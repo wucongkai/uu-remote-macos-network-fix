@@ -16,6 +16,7 @@ const (
 type Config struct {
 	Port          int  `json:"port"`
 	AutoStartCore bool `json:"autoStartCore"`
+	EnableP2P     bool `json:"enableP2P"`
 }
 
 // Default returns the default application configuration.
@@ -23,6 +24,7 @@ func Default() Config {
 	return Config{
 		Port:          DefaultPort,
 		AutoStartCore: true,
+		EnableP2P:     false,
 	}
 }
 
