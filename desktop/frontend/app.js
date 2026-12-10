@@ -15,6 +15,7 @@
     testBtn: $('testBtn'),
     loginStartToggle: $('loginStartToggle'),
     enableP2PToggle: $('enableP2PToggle'),
+    repoLinkBtn: $('repoLinkBtn'),
     feedbackLine: $('feedbackLine'),
     openUUBtn: $('openUUBtn'),
     guideBtn: $('guideBtn'),
@@ -54,16 +55,11 @@
     toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 2000);
   }
 
+  let lastRenderedError = '';
+
   function setFeedback(text, kind) {
     el.feedbackLine.textContent = text;
     el.feedbackLine.className = 'feedback-line' + (kind ? ' ' + kind : '');
-  }
-
-  const defaultFeedbackNodes = Array.from(el.feedbackLine.childNodes, (n) => n.cloneNode(true));
-
-  function renderDefaultFeedback() {
-    el.feedbackLine.className = 'feedback-line';
-    el.feedbackLine.replaceChildren(...defaultFeedbackNodes.map((n) => n.cloneNode(true)));
   }
 
   async function openGitHubURL(url, errPrefix) {
@@ -76,10 +72,12 @@
     }
   }
 
-  el.feedbackLine.addEventListener('click', (e) => {
-    if (!e.target.closest('button.feedback-link')) return;
-    openGitHubURL(REPO_URL, '打开链接失败：');
-  });
+  if (el.repoLinkBtn) {
+    el.repoLinkBtn.title = REPO_URL;
+    el.repoLinkBtn.addEventListener('click', () => {
+      openGitHubURL(REPO_URL);
+    });
+  }
 
   function backend() {
     return window.go && window.go.main && window.go.main.App;
@@ -158,7 +156,13 @@
     el.enableP2PToggle.checked = !!state.enableP2P;
 
     if (state.lastError) {
+      lastRenderedError = state.lastError;
       setFeedback(state.lastError, 'fail');
+    } else if (lastRenderedError) {
+      if (el.feedbackLine.textContent === lastRenderedError) {
+        setFeedback('', '');
+      }
+      lastRenderedError = '';
     }
   }
 
@@ -200,7 +204,7 @@
     try {
       const port = parseInt(el.portInput.value, 10) || currentState.port || 17891;
       await app.StartProxy(port);
-      renderDefaultFeedback();
+      setFeedback('', '');
       renderState(await app.GetState());
     } catch (err) {
       setFeedback('启动失败：' + err, 'fail');
@@ -214,7 +218,7 @@
     el.stopBtn.disabled = true;
     try {
       await app.StopProxy();
-      renderDefaultFeedback();
+      setFeedback('', '');
       renderState(await app.GetState());
     } catch (err) {
       setFeedback('停止失败：' + err, 'fail');

@@ -74,8 +74,8 @@
       <span>启用 SOCKS5 UDP / P2P 转发（降低画面卡顿）</span>
     </label>
 
-    <!-- 说明 / 检测结果 / 错误提示行 -->
-    <p id="feedbackLine" class="feedback-line">如有问题或建议，欢迎到 <button type="button" class="feedback-link" title="https://github.com/wucongkai/uu-remote-macos-network-fix">GitHub 仓库</button>反馈，开发者会在空闲时跟进处理。</p>
+    <!-- 常驻反馈提示行 -->
+    <p class="repo-note">如有问题或建议，欢迎到 <button id="repoLinkBtn" type="button" class="inline-link">GitHub 仓库</button>反馈，开发者会在空闲时跟进处理。</p>
 
     <!-- 底部快捷操作 -->
     <div class="bottom-row">
@@ -83,6 +83,9 @@
       <button id="guideBtn" class="mac-btn" type="button">使用说明</button>
       <button id="mainCheckUpdateBtn" class="mac-btn" type="button">检查更新</button>
     </div>
+
+    <!-- 动态检测结果 / 更新进度 / 错误提示行 -->
+    <p id="feedbackLine" class="feedback-line" aria-live="polite"></p>
 
     <!-- 页脚提示 -->
     <p class="footer-note">关闭窗口后，已启动的适配服务仍会在后台继续运行（可在菜单栏/托盘重新打开或退出）。</p>

@@ -312,14 +312,23 @@ body {
   cursor: pointer;
 }
 
-/* 说明与检测状态行 */
+/* 常驻反馈提示行与动态状态提示行 */
+.repo-note,
 .feedback-line {
   font-size: 12.5px;
   color: var(--text-secondary);
-  margin-bottom: 12px;
-  min-height: 20px;
   user-select: text;
   flex-shrink: 0;
+}
+
+.repo-note {
+  margin-bottom: 12px;
+}
+
+.feedback-line {
+  margin-bottom: 6px;
+  min-height: 20px;
+  overflow-wrap: anywhere;
 }
 
 .feedback-line.ok {
@@ -330,7 +339,7 @@ body {
   color: var(--red);
 }
 
-.feedback-link {
+.inline-link {
   display: inline;
   border: none;
   background: transparent;
@@ -341,12 +350,12 @@ body {
   cursor: pointer;
 }
 
-.feedback-link:hover {
+.inline-link:hover {
   color: var(--accent-hover);
   text-decoration: underline;
 }
 
-.feedback-link:focus-visible {
+.inline-link:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 3px;
