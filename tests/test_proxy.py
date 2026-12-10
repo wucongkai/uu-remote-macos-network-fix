@@ -12,6 +12,7 @@ import uu_connection_proxy as proxy
 class ProxyTests(unittest.TestCase):
     def tearDown(self):
         proxy.CACHE.clear()
+        proxy.BAD_IPS.clear()
 
     def test_clienthello_record_split_preserves_handshake(self):
         context = ssl.create_default_context()
@@ -168,6 +169,34 @@ class ProxyTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 proxy.dial_upstream("api.nrd.nie.163.com", 443)
             self.assertEqual(dialed, [("123.58.184.232", 443)])
+
+    def test_dial_upstream_skips_cooling_down_dead_ip(self):
+        proxy.CACHE.clear()
+        proxy.BAD_IPS.clear()
+        dialed = []
+        sentinel = object()
+
+        def fake_connect(addr, timeout=3):
+            dialed.append(addr)
+            if addr == ("123.58.184.232", 443):
+                raise TimeoutError("timed out")
+            return sentinel
+
+        with patch.object(proxy, "resolve", return_value=["123.58.184.232"]), \
+             patch.object(proxy, "resolve_system", return_value=["60.188.233.97"]), \
+             patch.object(proxy.socket, "create_connection", side_effect=fake_connect):
+            conn, ip = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn, sentinel)
+            self.assertEqual(ip, "60.188.233.97")
+            self.assertEqual(dialed, [("123.58.184.232", 443), ("60.188.233.97", 443)])
+
+            # Even after DNS cache expires, dead IP is skipped during cooldown.
+            proxy.CACHE.clear()
+            dialed.clear()
+            conn2, ip2 = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn2, sentinel)
+            self.assertEqual(ip2, "60.188.233.97")
+            self.assertEqual(dialed, [("60.188.233.97", 443)])
 
 
 if __name__ == "__main__":

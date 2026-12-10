@@ -553,6 +553,67 @@ func TestSOCKS5ErrorCodesDistinguishDNSAndDialFailure(t *testing.T) {
 	runCase("dial-fail", false, 0x05)
 }
 
+func TestDialUpstreamSkipsCoolingDownDeadIPAndRetriesOnRecovery(t *testing.T) {
+	srv := NewServer(nil)
+	srv.attemptTimeout = time.Second
+	srv.badIPTTL = 5 * time.Minute
+	srv.resolveFn = func(ctx context.Context, host string) ([]string, error) {
+		return []string{"123.58.184.232"}, nil
+	}
+	fallbackIPs := []string{"60.188.233.97"}
+	srv.fallbackResolveFn = func(ctx context.Context, host string) ([]string, error) {
+		return fallbackIPs, nil
+	}
+
+	var dialed []string
+	failPrimary := true
+	srv.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if addr == "123.58.184.232:443" && failPrimary {
+			return nil, errors.New("i/o timeout")
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	// First dial hits dead IP, marks it bad, falls back to 60.188.233.97.
+	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	if err != nil || ip != "60.188.233.97" {
+		t.Fatalf("first dial failed: ip=%s err=%v", ip, err)
+	}
+	_ = conn.Close()
+	if len(dialed) != 2 || dialed[0] != "123.58.184.232:443" || dialed[1] != "60.188.233.97:443" {
+		t.Fatalf("unexpected first dial sequence: %v", dialed)
+	}
+
+	// Simulate DNS cache expiry: dead IP is still cooling down, so it must be skipped without dialing!
+	srv.evictCachedHost("api.nrd.nie.163.com")
+	dialed = nil
+	conn2, ip2, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	if err != nil || ip2 != "60.188.233.97" {
+		t.Fatalf("second dial after cache expiry failed: ip=%s err=%v", ip2, err)
+	}
+	_ = conn2.Close()
+	if len(dialed) != 1 || dialed[0] != "60.188.233.97:443" {
+		t.Fatalf("expected cooling-down dead IP to be skipped, got dialed=%v", dialed)
+	}
+
+	// Last-resort recovery: if fallback has no other IP and primary recovered, deferred bad IP is still retried.
+	srv.evictCachedHost("api.nrd.nie.163.com")
+	fallbackIPs = nil
+	failPrimary = false
+	dialed = nil
+	conn3, ip3, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	if err != nil || ip3 != "123.58.184.232" {
+		t.Fatalf("expected last-resort recovery of cooled-down IP, got ip=%s err=%v", ip3, err)
+	}
+	_ = conn3.Close()
+	if len(dialed) != 1 || dialed[0] != "123.58.184.232:443" {
+		t.Fatalf("unexpected recovery dial sequence: %v", dialed)
+	}
+}
+
 func itoa(n int) string {
 	return strconv.Itoa(n)
 }

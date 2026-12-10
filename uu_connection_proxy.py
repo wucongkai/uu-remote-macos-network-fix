@@ -6,6 +6,8 @@ from logging.handlers import RotatingFileHandler
 ALLOWED_SUFFIXES=('163.com','netease.com','gameviewer.com','126.net','127.net')
 DNS_SERVERS=('223.5.5.5','210.32.32.1','210.32.32.10','119.29.29.29')
 CACHE={}
+BAD_IPS={}
+BAD_IP_TTL=300
 LOCK=threading.Lock()
 
 def recv_exact(sock,n):
@@ -59,12 +61,31 @@ def query_tcp_dns_server(server,host,timeout=3):
  if not ips:raise OSError('DNS no public IPv4 address')
  return ips,ttl
 
+def mark_bad_ip(ip):
+ with LOCK:BAD_IPS[ip]=time.monotonic()+BAD_IP_TTL
+
+def clear_bad_ip(ip):
+ with LOCK:BAD_IPS.pop(ip,None)
+
+def partition_good_bad(ips):
+ now=time.monotonic();good=[];bad=[]
+ with LOCK:
+  for ip in ips:
+   exp=BAD_IPS.get(ip)
+   if exp is not None:
+    if exp>now:bad.append(ip);continue
+    BAD_IPS.pop(ip,None)
+   good.append(ip)
+ return good,bad
+
 def resolve_system(host,timeout=2.0):
  collected=[];last_err=None
  for server in DNS_SERVERS[1:]:
   try:
    ips,_=query_tcp_dns_server(server,host,timeout=min(1.5,timeout))
    collected.extend(ips)
+   good,_=partition_good_bad(filter_global_ipv4(collected))
+   if good:return good
   except (OSError,ValueError,IndexError,struct.error) as e:last_err=e
  result=[];err=[]
  def worker():
@@ -105,42 +126,59 @@ def dial_upstream(host,port):
   return socket.create_connection((ip,port),timeout=3),ip
  deadline=time.monotonic()+12.0
  primary_deadline=time.monotonic()+6.0
- tried=set();last_err=None;dns_err=None
+ tried=set();deferred_bad=[];last_err=None;dns_err=None
  try:ips=filter_global_ipv4(resolve(host))
  except OSError as e:ips=[];dns_err=e
- for ip in ips:
+ good,bad=partition_good_bad(ips)
+ deferred_bad.extend(bad)
+ for ip in good:
   if ip in tried:continue
   rem=min(3.0,primary_deadline-time.monotonic(),deadline-time.monotonic())
   if rem<=0:break
   tried.add(ip)
   try:
    conn=socket.create_connection((ip,port),timeout=rem)
+   clear_bad_ip(ip)
    with LOCK:
     saved=CACHE.get(host)
     if saved and ip in saved[0] and saved[0][0]!=ip:
      CACHE[host]=([ip]+[x for x in saved[0] if x!=ip],saved[1])
    return conn,ip
-  except OSError as e:last_err=e
+  except OSError as e:mark_bad_ip(ip);last_err=e
  with LOCK:CACHE.pop(host,None)
  rem=deadline-time.monotonic()
  if rem>0:
-  logging.info('primary candidates failed, falling back to system DNS host=%s',host)
+  logging.info('primary candidates failed, falling back to secondary DNS host=%s',host)
   try:fb_ips=filter_global_ipv4(resolve_system(host,timeout=min(2.0,rem)))
   except OSError as e:
-   logging.warning('system DNS fallback failed host=%s error=%s',host,type(e).__name__)
+   logging.warning('fallback DNS failed host=%s error=%s',host,type(e).__name__)
    fb_ips=[]
    if dns_err is not None:dns_err=OSError(f'{dns_err}; fallback: {e}')
    else:dns_err=e
-  for ip in fb_ips:
+  fb_good,fb_bad=partition_good_bad(fb_ips)
+  deferred_bad.extend(fb_bad)
+  for ip in fb_good:
    if ip in tried:continue
    rem=min(3.0,deadline-time.monotonic())
    if rem<=0:break
    tried.add(ip)
    try:
     conn=socket.create_connection((ip,port),timeout=rem)
-    with LOCK:CACHE[host]=([ip]+[x for x in fb_ips if x!=ip],time.monotonic()+60)
+    clear_bad_ip(ip)
+    with LOCK:CACHE[host]=([ip]+[x for x in fb_good if x!=ip],time.monotonic()+300)
     return conn,ip
-   except OSError as e:last_err=e
+   except OSError as e:mark_bad_ip(ip);last_err=e
+ for ip in deferred_bad:
+  if ip in tried:continue
+  rem=min(3.0,deadline-time.monotonic())
+  if rem<=0:break
+  tried.add(ip)
+  try:
+   conn=socket.create_connection((ip,port),timeout=rem)
+   clear_bad_ip(ip)
+   with LOCK:CACHE[host]=([ip],time.monotonic()+300)
+   return conn,ip
+  except OSError as e:mark_bad_ip(ip);last_err=e
  raise last_err or dns_err or OSError('upstream connection failed')
 
 def allowed(host):
