@@ -1,12 +1,20 @@
 package updater
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +24,10 @@ const (
 	DefaultRepo    = "wucongkai/uu-remote-macos-network-fix"
 	DefaultAPIBase = "https://api.github.com"
 	DefaultWebBase = "https://github.com"
-	maxBodyBytes   = 256 * 1024
+
+	maxMetadataBytes = 256 * 1024
+	maxChecksumBytes = 64 * 1024
+	maxAssetBytes    = 100 * 1024 * 1024
 )
 
 // CheckResult describes the outcome of checking GitHub Releases for a newer version.
@@ -24,20 +35,34 @@ type CheckResult struct {
 	CurrentVersion string `json:"currentVersion"`
 	LatestVersion  string `json:"latestVersion"`
 	HasUpdate      bool   `json:"hasUpdate"`
+	CanAutoInstall bool   `json:"canAutoInstall"`
+	AssetName      string `json:"assetName"`
 	ReleaseURL     string `json:"releaseUrl"`
 	DownloadURL    string `json:"downloadUrl"`
+	ChecksumURL    string `json:"checksumUrl"`
 	ReleaseNotes   string `json:"releaseNotes"`
 	Checked        bool   `json:"checked"`
 	Message        string `json:"message"`
 }
 
-// Checker queries GitHub Releases for the latest published desktop version.
+// Progress reports live in-app update download/verify/install progress to the UI.
+type Progress struct {
+	Stage      string `json:"stage"`
+	Percent    int    `json:"percent"`
+	Downloaded int64  `json:"downloaded"`
+	Total      int64  `json:"total"`
+	Message    string `json:"message"`
+}
+
+// Checker queries GitHub Releases and downloads verified platform packages.
 type Checker struct {
-	Repo    string
-	APIBase string
-	WebBase string
-	GOOS    string
-	Client  *http.Client
+	Repo                  string
+	APIBase               string
+	WebBase               string
+	GOOS                  string
+	Client                *http.Client
+	DownloadClient        *http.Client
+	allowInsecureTestURLs bool
 }
 
 // NewChecker returns a Checker configured for the official repository.
@@ -49,6 +74,9 @@ func NewChecker(goos string) *Checker {
 		GOOS:    goos,
 		Client: &http.Client{
 			Timeout: 6 * time.Second,
+		},
+		DownloadClient: &http.Client{
+			Timeout: 3 * time.Minute,
 		},
 	}
 }
@@ -78,6 +106,14 @@ func (c *Checker) ReleasesPageURL() string {
 		repo = DefaultRepo
 	}
 	return fmt.Sprintf("%s/%s/releases", webBase, repo)
+}
+
+func (c *Checker) isAllowedURL(raw string) bool {
+	if c.allowInsecureTestURLs {
+		u, err := url.Parse(raw)
+		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	}
+	return IsSafeReleaseURL(raw)
 }
 
 // Check queries the latest GitHub Release and compares it against currentVersion.
@@ -124,7 +160,7 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult
 		return res, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
 	if err != nil {
 		res.Message = "读取更新信息失败"
 		return res, err
@@ -145,10 +181,23 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult
 
 	latest := NormalizeVersion(rel.TagName)
 	res.LatestVersion = latest
-	if IsSafeReleaseURL(rel.HTMLURL) {
+	if c.isAllowedURL(rel.HTMLURL) {
 		res.ReleaseURL = rel.HTMLURL
 	}
-	res.DownloadURL = pickPlatformDownloadURL(c.GOOS, rel.Assets, res.ReleaseURL)
+
+	assetName, assetURL := c.pickAutoInstallAsset(rel.Assets)
+	checksumURL := c.pickChecksumURL(rel.Assets)
+	if assetName != "" && assetURL != "" {
+		res.AssetName = assetName
+		res.DownloadURL = assetURL
+	} else {
+		res.DownloadURL = res.ReleaseURL
+	}
+	res.ChecksumURL = checksumURL
+	res.CanAutoInstall = (c.GOOS == "darwin" || c.GOOS == "windows") &&
+		res.AssetName != "" &&
+		c.isAllowedURL(res.DownloadURL) &&
+		c.isAllowedURL(res.ChecksumURL)
 	res.ReleaseNotes = summarizeNotes(rel.Body, 240)
 
 	cmp, ok := CompareVersions(current, latest)
@@ -160,6 +209,220 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult
 		res.Message = fmt.Sprintf("当前已是最新版本（%s）", current)
 	}
 	return res, nil
+}
+
+// DownloadAndVerify downloads the platform asset and SHA256SUMS.txt into a temporary directory,
+// verifies the SHA256 checksum, and returns the verified asset file path and temp directory.
+// On any error, the temporary directory is removed before returning.
+func (c *Checker) DownloadAndVerify(ctx context.Context, info CheckResult, onProgress func(Progress)) (filePath, workDir string, err error) {
+	if !info.CanAutoInstall || info.AssetName == "" || !c.isAllowedURL(info.DownloadURL) || !c.isAllowedURL(info.ChecksumURL) {
+		return "", "", errors.New("当前版本缺少自动更新所需安装包或校验文件，请手动下载")
+	}
+
+	report := func(p Progress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+
+	dlClient := c.buildSafeDownloadClient()
+
+	report(Progress{Stage: "checksum", Percent: 0, Message: "正在获取 SHA256 校验文件..."})
+	expectedHash, err := c.fetchExpectedSHA256(ctx, dlClient, info.ChecksumURL, info.AssetName, info.CurrentVersion)
+	if err != nil {
+		return "", "", fmt.Errorf("获取校验信息失败: %w", err)
+	}
+
+	workDir, err = os.MkdirTemp("", "uu-hdu-update-*")
+	if err != nil {
+		return "", "", fmt.Errorf("创建临时目录失败: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
+
+	safeName := filepath.Base(info.AssetName)
+	if safeName == "." || safeName == "/" || safeName == "" {
+		return "", "", errors.New("安装包文件名无效")
+	}
+	filePath = filepath.Join(workDir, safeName)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "UU-HDU-Fix/"+strings.TrimPrefix(NormalizeVersion(info.CurrentVersion), "v"))
+
+	resp, err := dlClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("下载更新包失败（网络异常或连接超时）: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("下载更新包失败（HTTP %d）", resp.StatusCode)
+	}
+	if resp.ContentLength > maxAssetBytes {
+		return "", "", errors.New("更新包体积异常，已取消下载")
+	}
+
+	out, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", "", fmt.Errorf("创建更新临时文件失败: %w", err)
+	}
+
+	hasher := sha256.New()
+	total := resp.ContentLength
+	var downloaded int64
+	buf := make([]byte, 32*1024)
+	lastPercent := -1
+	lastReport := time.Time{}
+
+	report(Progress{Stage: "downloading", Percent: 0, Total: total, Message: fmt.Sprintf("正在下载 %s...", info.LatestVersion)})
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			downloaded += int64(n)
+			if downloaded > maxAssetBytes {
+				_ = out.Close()
+				return "", "", errors.New("更新包体积超出安全上限，已取消")
+			}
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				_ = out.Close()
+				return "", "", fmt.Errorf("写入更新文件失败: %w", werr)
+			}
+			_, _ = hasher.Write(buf[:n])
+
+			pct := 0
+			if total > 0 {
+				pct = int(downloaded * 100 / total)
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			now := time.Now()
+			if pct != lastPercent && (now.Sub(lastReport) >= 120*time.Millisecond || pct == 100) {
+				lastPercent = pct
+				lastReport = now
+				msg := fmt.Sprintf("正在下载 %s（%d%%）...", info.LatestVersion, pct)
+				if total <= 0 {
+					msg = fmt.Sprintf("正在下载 %s（%.1f MB）...", info.LatestVersion, float64(downloaded)/(1024*1024))
+				}
+				report(Progress{
+					Stage:      "downloading",
+					Percent:    pct,
+					Downloaded: downloaded,
+					Total:      total,
+					Message:    msg,
+				})
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = out.Close()
+			return "", "", fmt.Errorf("下载更新包中断: %w", rerr)
+		}
+	}
+	if err := out.Close(); err != nil {
+		return "", "", err
+	}
+
+	report(Progress{Stage: "verifying", Percent: 100, Downloaded: downloaded, Total: total, Message: "正在校验 SHA256 完整性..."})
+	actualHash := strings.ToLower(hex.EncodeToString(hasher.Sum(nil)))
+	if subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedHash)) != 1 {
+		return "", "", errors.New("SHA256 校验未通过，文件可能损坏或被篡改，已放弃更新")
+	}
+
+	cleanup = false
+	return filePath, workDir, nil
+}
+
+func (c *Checker) buildSafeDownloadClient() *http.Client {
+	base := c.DownloadClient
+	if base == nil {
+		base = c.Client
+	}
+	var transport http.RoundTripper
+	timeout := 3 * time.Minute
+	if base != nil {
+		transport = base.Transport
+		if base.Timeout > 0 {
+			timeout = base.Timeout
+		}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("重定向次数过多")
+			}
+			if !c.isAllowedURL(req.URL.String()) {
+				return fmt.Errorf("拒绝跳转至非官方域名: %s", req.URL.Host)
+			}
+			return nil
+		},
+	}
+}
+
+func (c *Checker) fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumURL, assetName, currentVersion string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "UU-HDU-Fix/"+strings.TrimPrefix(NormalizeVersion(currentVersion), "v"))
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
+	if err != nil {
+		return "", err
+	}
+	return ParseSHA256Sums(data, assetName)
+}
+
+// ParseSHA256Sums extracts the expected 64-character lowercase hex SHA256 digest for assetName.
+func ParseSHA256Sums(data []byte, assetName string) (string, error) {
+	target := filepath.Base(strings.TrimSpace(assetName))
+	if target == "" {
+		return "", errors.New("空的目标文件名")
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		name := strings.TrimPrefix(fields[1], "*")
+		name = filepath.Base(name)
+		if name != target {
+			continue
+		}
+		if len(hash) != 64 {
+			return "", errors.New("SHA256 格式无效")
+		}
+		if _, err := hex.DecodeString(hash); err != nil {
+			return "", errors.New("SHA256 编码无效")
+		}
+		return hash, nil
+	}
+	return "", fmt.Errorf("SHA256SUMS.txt 中未找到 %s 的校验值", target)
 }
 
 // NormalizeVersion ensures a non-empty version string has a leading "v".
@@ -229,7 +492,7 @@ func parseVersionParts(v string) ([]int, bool) {
 	return parts, true
 }
 
-// IsSafeReleaseURL restricts browser navigation to official GitHub HTTPS URLs.
+// IsSafeReleaseURL restricts network fetches and browser navigation to official GitHub HTTPS URLs.
 func IsSafeReleaseURL(raw string) bool {
 	if strings.TrimSpace(raw) == "" {
 		return false
@@ -242,24 +505,35 @@ func IsSafeReleaseURL(raw string) bool {
 	return host == "github.com" || strings.HasSuffix(host, ".githubusercontent.com")
 }
 
-func pickPlatformDownloadURL(goos string, assets []githubAsset, fallback string) string {
+func (c *Checker) pickAutoInstallAsset(assets []githubAsset) (string, string) {
 	var patterns []string
-	switch goos {
+	switch c.GOOS {
 	case "darwin":
-		patterns = []string{"macos-universal.dmg", "macos-universal.zip", ".dmg"}
+		// macOS in-app replacement unpacks the .zip containing the .app bundle via ditto.
+		patterns = []string{"macos-universal.zip"}
 	case "windows":
-		patterns = []string{"windows-amd64.exe", "windows-amd64.zip", ".exe"}
+		// Windows in-app replacement swaps the single-file .exe directly.
+		patterns = []string{"windows-amd64.exe"}
 	default:
-		return fallback
+		return "", ""
 	}
 	for _, pat := range patterns {
 		for _, a := range assets {
-			if strings.Contains(strings.ToLower(a.Name), pat) && IsSafeReleaseURL(a.BrowserDownloadURL) {
-				return a.BrowserDownloadURL
+			if strings.Contains(strings.ToLower(a.Name), pat) && c.isAllowedURL(a.BrowserDownloadURL) {
+				return a.Name, a.BrowserDownloadURL
 			}
 		}
 	}
-	return fallback
+	return "", ""
+}
+
+func (c *Checker) pickChecksumURL(assets []githubAsset) string {
+	for _, a := range assets {
+		if strings.EqualFold(strings.TrimSpace(a.Name), "SHA256SUMS.txt") && c.isAllowedURL(a.BrowserDownloadURL) {
+			return a.BrowserDownloadURL
+		}
+	}
+	return ""
 }
 
 func summarizeNotes(body string, maxRunes int) string {

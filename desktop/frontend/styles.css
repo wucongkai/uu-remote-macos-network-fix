@@ -129,8 +129,13 @@ body {
   transition: background-color 0.12s ease;
 }
 
-.update-pill:hover {
+.update-pill:hover:not(:disabled) {
   background: rgba(0, 122, 255, 0.18);
+}
+
+.update-pill:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 
 .subtitle {

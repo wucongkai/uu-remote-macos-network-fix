@@ -18,6 +18,7 @@
     feedbackLine: $('feedbackLine'),
     openUUBtn: $('openUUBtn'),
     guideBtn: $('guideBtn'),
+    mainCheckUpdateBtn: $('mainCheckUpdateBtn'),
     guideModal: $('guideModal'),
     closeGuideBtn: $('closeGuideBtn'),
     copySummaryBtn: $('copySummaryBtn'),
@@ -25,6 +26,7 @@
     modalVersionText: $('modalVersionText'),
     updateStatusText: $('updateStatusText'),
     checkUpdateBtn: $('checkUpdateBtn'),
+    installUpdateBtn: $('installUpdateBtn'),
     downloadUpdateBtn: $('downloadUpdateBtn'),
     portInput: $('portInput'),
     savePortBtn: $('savePortBtn'),
@@ -74,21 +76,36 @@
     }
   }
 
+  let updateInProgress = false;
+  let fallbackToManualDownload = false;
+
   function renderUpdate(update) {
     if (!update) {
       el.updateBadgeBtn.classList.add('hidden');
+      el.installUpdateBtn.classList.add('hidden');
       el.downloadUpdateBtn.classList.add('hidden');
       return;
     }
-    if (update.message) {
+    if (update.message && !updateInProgress) {
       el.updateStatusText.textContent = update.message;
     }
     if (update.hasUpdate) {
-      el.updateBadgeBtn.textContent = `新版本 ${update.latestVersion} · 下载`;
+      const canAuto = !!update.canAutoInstall && !fallbackToManualDownload;
+      if (!updateInProgress) {
+        el.updateBadgeBtn.textContent = canAuto
+          ? `立即更新 ${update.latestVersion}`
+          : `手动下载 ${update.latestVersion}`;
+      }
       el.updateBadgeBtn.classList.remove('hidden');
       el.downloadUpdateBtn.classList.remove('hidden');
+      if (canAuto) {
+        el.installUpdateBtn.classList.remove('hidden');
+      } else {
+        el.installUpdateBtn.classList.add('hidden');
+      }
     } else {
       el.updateBadgeBtn.classList.add('hidden');
+      el.installUpdateBtn.classList.add('hidden');
       el.downloadUpdateBtn.classList.add('hidden');
     }
   }
@@ -296,30 +313,87 @@
       showToast('打开下载页失败：' + err);
     }
   };
-  el.updateBadgeBtn.addEventListener('click', openReleasePage);
-  el.downloadUpdateBtn.addEventListener('click', openReleasePage);
 
-  el.checkUpdateBtn.addEventListener('click', async () => {
+  function setUpdateButtonsBusy(busy) {
+    updateInProgress = busy;
+    el.mainCheckUpdateBtn.disabled = busy;
+    el.checkUpdateBtn.disabled = busy;
+    el.installUpdateBtn.disabled = busy;
+    el.updateBadgeBtn.disabled = busy;
+  }
+
+  const runInstallUpdate = async () => {
     const app = backend();
-    if (!app) return;
+    if (!app || updateInProgress) return;
+    const upd = currentState.update;
+    if (!upd || !upd.hasUpdate) return;
+    if (!upd.canAutoInstall || fallbackToManualDownload) {
+      await openReleasePage();
+      return;
+    }
+
+    setUpdateButtonsBusy(true);
+    el.updateBadgeBtn.textContent = '更新中...';
+    el.installUpdateBtn.textContent = '更新中...';
+    setFeedback(`正在下载并校验 ${upd.latestVersion}...`, '');
+    el.updateStatusText.textContent = `正在下载并校验 ${upd.latestVersion}...`;
+    try {
+      await app.InstallUpdate();
+      setFeedback('校验通过，正在重启到新版本...', 'ok');
+      el.updateStatusText.textContent = '校验通过，正在重启到新版本...';
+    } catch (err) {
+      fallbackToManualDownload = true;
+      const msg = String(err).replace(/^Error:\s*/, '');
+      setFeedback('自动更新失败：' + msg + '（可点击右上角按钮手动下载）', 'fail');
+      el.updateStatusText.textContent = '自动更新失败：' + msg;
+      setUpdateButtonsBusy(false);
+      el.installUpdateBtn.textContent = '立即更新';
+      renderUpdate(currentState.update);
+    }
+  };
+
+  const runManualCheckUpdate = async () => {
+    const app = backend();
+    if (!app || updateInProgress) return;
+    fallbackToManualDownload = false;
+    el.mainCheckUpdateBtn.disabled = true;
     el.checkUpdateBtn.disabled = true;
+    el.mainCheckUpdateBtn.textContent = '检查中...';
     el.checkUpdateBtn.textContent = '检查中...';
+    setFeedback('正在连接 GitHub 检查最新版本...', '');
     el.updateStatusText.textContent = '正在连接 GitHub 检查最新版本...';
     try {
       const res = await app.CheckForUpdates();
       if (res && res.checked) {
         currentState.update = res;
         renderUpdate(res);
+        setFeedback(res.message, res.hasUpdate ? 'ok' : '');
+        if (res.hasUpdate) {
+          showToast(res.canAutoInstall ? `发现 ${res.latestVersion}，点击右上角即可自动更新` : `发现 ${res.latestVersion}，可前往下载`);
+        } else {
+          showToast(res.message);
+        }
       } else if (res && res.message) {
         el.updateStatusText.textContent = res.message;
+        setFeedback(res.message, 'fail');
       }
     } catch (err) {
-      el.updateStatusText.textContent = '检查更新失败：' + err;
+      const msg = '检查更新失败：' + err;
+      el.updateStatusText.textContent = msg;
+      setFeedback(msg, 'fail');
     } finally {
+      el.mainCheckUpdateBtn.disabled = false;
       el.checkUpdateBtn.disabled = false;
+      el.mainCheckUpdateBtn.textContent = '检查更新';
       el.checkUpdateBtn.textContent = '检查更新';
     }
-  });
+  };
+
+  el.updateBadgeBtn.addEventListener('click', runInstallUpdate);
+  el.installUpdateBtn.addEventListener('click', runInstallUpdate);
+  el.downloadUpdateBtn.addEventListener('click', openReleasePage);
+  el.mainCheckUpdateBtn.addEventListener('click', runManualCheckUpdate);
+  el.checkUpdateBtn.addEventListener('click', runManualCheckUpdate);
 
   el.openLogDirBtn.addEventListener('click', async () => {
     const app = backend();
@@ -340,6 +414,21 @@
     if (window.runtime && window.runtime.EventsOn) {
       window.runtime.EventsOn('state:changed', renderState);
       window.runtime.EventsOn('log:entry', appendLog);
+      window.runtime.EventsOn('update:progress', (p) => {
+        if (!p || !p.message) return;
+        el.updateStatusText.textContent = p.message;
+        if (p.stage === 'error') {
+          setFeedback(p.message, 'fail');
+        } else if (p.stage === 'restarting' || p.stage === 'installing') {
+          setFeedback(p.message, 'ok');
+          el.updateBadgeBtn.textContent = '重启中...';
+        } else {
+          setFeedback(p.message, '');
+          if (p.stage === 'downloading' && p.percent > 0) {
+            el.updateBadgeBtn.textContent = `下载 ${p.percent}%`;
+          }
+        }
+      });
     }
     const [state, logs] = await Promise.all([app.GetState(), app.GetLogs()]);
     renderState(state);

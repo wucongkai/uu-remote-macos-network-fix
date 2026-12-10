@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -47,6 +48,7 @@ type App struct {
 	server    *proxy.Server
 	updater   *updater.Checker
 	update    *updater.CheckResult
+	updating  atomic.Bool
 	lastError string
 }
 
@@ -83,6 +85,8 @@ func NewApp(version string) *App {
 }
 
 func (a *App) startup(ctx context.Context) {
+	updater.CleanupPreviousUpdate()
+
 	a.mu.Lock()
 	a.ctx = ctx
 	autoStartCore := a.cfg.AutoStartCore
@@ -415,6 +419,95 @@ func (a *App) OpenUpdateURL(targetURL string) error {
 		return nil
 	}
 	return fmt.Errorf("应用上下文尚未就绪")
+}
+
+func (a *App) emitUpdateProgress(p updater.Progress) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		runtime.EventsEmit(ctx, "update:progress", p)
+	}
+}
+
+// InstallUpdate downloads the latest verified release package, verifies its SHA256 digest,
+// replaces the running app bundle/executable, and restarts into the new version.
+func (a *App) InstallUpdate() error {
+	if !a.updating.CompareAndSwap(false, true) {
+		return fmt.Errorf("更新正在进行中，请稍候")
+	}
+	defer a.updating.Store(false)
+
+	a.mu.Lock()
+	var cached *updater.CheckResult
+	if a.update != nil {
+		u := *a.update
+		cached = &u
+	}
+	ctx := a.ctx
+	a.mu.Unlock()
+
+	var info updater.CheckResult
+	if cached != nil && cached.Checked && cached.HasUpdate {
+		info = *cached
+	} else {
+		a.emitUpdateProgress(updater.Progress{Stage: "checking", Message: "正在检查最新版本..."})
+		chkCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		res, err := a.updater.Check(chkCtx, a.version)
+		cancel()
+		if err != nil {
+			a.emitUpdateProgress(updater.Progress{Stage: "error", Message: res.Message})
+			return fmt.Errorf("%s", res.Message)
+		}
+		a.mu.Lock()
+		copyRes := res
+		a.update = &copyRes
+		a.mu.Unlock()
+		a.emitState()
+		info = res
+	}
+
+	if !info.HasUpdate {
+		a.emitUpdateProgress(updater.Progress{Stage: "uptodate", Message: info.Message})
+		return fmt.Errorf("%s", info.Message)
+	}
+	if !info.CanAutoInstall {
+		msg := "当前环境不支持自动覆盖安装，请点击手动下载更新"
+		a.emitUpdateProgress(updater.Progress{Stage: "error", Message: msg})
+		return fmt.Errorf("%s", msg)
+	}
+
+	a.log.Info("开始下载并校验更新 %s (%s)...", info.LatestVersion, info.AssetName)
+	dlCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	filePath, workDir, err := a.updater.DownloadAndVerify(dlCtx, info, a.emitUpdateProgress)
+	if err != nil {
+		a.log.Warn("下载或校验更新失败: %v", err)
+		a.emitUpdateProgress(updater.Progress{Stage: "error", Message: err.Error()})
+		return err
+	}
+
+	a.emitUpdateProgress(updater.Progress{Stage: "installing", Percent: 100, Message: "SHA256 校验通过，正在替换并重启..."})
+	a.log.Info("SHA256 校验通过，开始替换并重启至 %s", info.LatestVersion)
+
+	if err := updater.ApplyDownloadedUpdate(filePath, workDir, os.Getpid(), func() {
+		tray.Stop()
+		_ = a.server.Stop()
+	}); err != nil {
+		_ = os.RemoveAll(workDir)
+		a.log.Warn("自动安装更新失败: %v", err)
+		a.emitUpdateProgress(updater.Progress{Stage: "error", Message: err.Error()})
+		return err
+	}
+
+	a.emitUpdateProgress(updater.Progress{Stage: "restarting", Percent: 100, Message: "更新已就绪，正在重启应用..."})
+	if ctx != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			runtime.Quit(ctx)
+		}()
+	}
+	return nil
 }
 
 // GetLogs returns all buffered log entries.

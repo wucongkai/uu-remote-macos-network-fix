@@ -36,7 +36,7 @@ UU 远程
 
 ### 方式一：桌面端应用 —— UU 连接助手（推荐，macOS / Windows 开箱即用）
 
-无需安装 Python，直接从本仓库的 [Releases 页面](https://github.com/wucongkai/uu-remote-macos-network-fix/releases) 下载对应平台绿色安装包（当前版本 `v0.1.04`）：
+无需安装 Python，直接从本仓库的 [Releases 页面](https://github.com/wucongkai/uu-remote-macos-network-fix/releases) 下载对应平台绿色安装包（当前版本 `v0.1.05`）：
 
 - **macOS（Apple Silicon & Intel 通用）**：下载 `UU-HDU-Fix-macos-universal.dmg`（或 `.zip`），拖入「应用程序」或直接双击运行。
   > 由于未使用付费 Apple 开发者证书公证，首次打开如提示“无法验证开发者”或“已损坏”，请在终端执行一次：
@@ -52,7 +52,7 @@ UU 远程
 - **一键检测连接**：直接通过本机 SOCKS5 代理探测 `https://api.nrd.nie.163.com/` 并验证 TLS 证书
 - **登录时自动启动**：首次启动默认开启，支持一键切换开机自启（macOS 写入 `~/Library/LaunchAgents`，Windows 写入 `HKCU\...\Run`）
 - **SOCKS5 UDP / P2P 转发模式（桌面端默认开启）**：支持 RFC 1928 `UDP ASSOCIATE` 与局域网/公网 P2P 端口转发，降低远控画面卡顿；可在主界面随时取消勾选切回仅 TCP `443` 严格模式（实时生效，仍仅监听 `127.0.0.1` 且严格拒绝回环/链路本地/IPv6 目标）
-- **自动检测更新**：启动后异步检查 GitHub Releases 最新版本（失败静默不打扰），发现新版本时在主界面提示并支持一键跳转下载，也可在“使用说明”弹窗内随时手动检查更新
+- **自动与手动更新**：启动后异步检查 GitHub Releases 最新版本（失败静默不打扰），主界面提供「检查更新」按钮；发现新版本后支持一键应用内下载、强制比对 `SHA256SUMS.txt` 校验并自动替换重启（若网络超时或运行目录不可写，自动降级为打开下载页手动更新）
 - **快捷操作**：支持一键打开 UU 远程，并在“使用说明”弹窗内查看代理填写步骤、实时日志及打开日志目录
 
 在 UU 远程 → 设置 → 网络代理 中填写：
@@ -68,7 +68,7 @@ UU 远程
 
 仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
 - 推送代码到 `main` 或发起 PR 时自动运行 Python 与 Go 单元测试，在 macOS 上生成 Universal 安装包，在 Linux Docker 容器中交叉编译并打包 Windows amd64 版本；
-- 推送以 `v` 开头的标签（例如 `git tag v0.1.04 && git push origin v0.1.04`）时，自动打包 `.dmg`、`.zip`、`.exe` 及 `SHA256SUMS.txt` 并发布到 **GitHub Releases**；
+- 推送以 `v` 开头的标签（例如 `git tag v0.1.05 && git push origin v0.1.05`）时，自动打包 `.dmg`、`.zip`、`.exe` 及 `SHA256SUMS.txt` 并发布到 **GitHub Releases**；
 - 也可以在 GitHub Actions 页面手动点击 `Run workflow` 触发构建并下载产物。
 
 ---
