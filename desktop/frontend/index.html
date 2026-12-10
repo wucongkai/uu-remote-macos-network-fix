@@ -53,6 +53,12 @@
       <span>登录时自动启动适配服务</span>
     </label>
 
+    <!-- 可选 SOCKS5 UDP / P2P 转发模式（默认关闭） -->
+    <label class="checkbox-row" title="开启后支持 SOCKS5 UDP ASSOCIATE 及 P2P 直连端口，可降低远程画面卡顿；仍仅监听 127.0.0.1 且拒绝本机回环目标">
+      <input id="enableP2PToggle" type="checkbox" />
+      <span>启用 SOCKS5 UDP / P2P 转发（降低画面卡顿，默认关闭）</span>
+    </label>
+
     <!-- 说明 / 检测结果 / 错误提示行 -->
     <p id="feedbackLine" class="feedback-line">检测只连接 UU 官方服务，不读取账号、验证码或远程桌面。</p>
 

@@ -52,6 +52,8 @@ var (
 		"119.29.29.29:53",
 	}
 
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 	nonGlobalPrefixes = mustParsePrefixes(
 		"0.0.0.0/8",
 		"100.64.0.0/10",
@@ -88,6 +90,20 @@ func IsGlobalIP(addr netip.Addr) bool {
 	return true
 }
 
+// IsP2PAllowedIP reports whether addr is an IPv4 address permitted in opt-in P2P mode:
+// publicly routable IPv4, RFC 1918 private LAN/campus IPv4, or RFC 6598 CGNAT IPv4.
+// Loopback, link-local, multicast, broadcast, reserved, and IPv6 addresses are always rejected.
+func IsP2PAllowedIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || !addr.Is4() {
+		return false
+	}
+	if IsGlobalIP(addr) {
+		return true
+	}
+	return addr.IsPrivate() || cgnatPrefix.Contains(addr)
+}
+
 // AllowedHost reports whether host matches one of the allowed UU / NetEase domain suffixes.
 func AllowedHost(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
@@ -104,6 +120,11 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+type failedIPMapping struct {
+	host      string
+	expiresAt time.Time
+}
+
 var (
 	errDNSFailed   = errors.New("DNS resolution failed")
 	errNoUntriedIP = errors.New("no untried upstream IP")
@@ -116,19 +137,27 @@ type Server struct {
 	dnsServers        []string
 	splitDelay        time.Duration
 	attemptTimeout    time.Duration
+	badIPTTL          time.Duration
 	dialFunc          func(ctx context.Context, network, addr string) (net.Conn, error)
 	resolveFn         func(ctx context.Context, host string) ([]string, error)
 	fallbackResolveFn func(ctx context.Context, host string) ([]string, error)
+	udpSendTargetFn   func(dst *net.UDPAddr) *net.UDPAddr
 
-	mu       sync.Mutex
-	listener net.Listener
-	running  bool
-	port     int
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	listener  net.Listener
+	stopCh    chan struct{}
+	p2pStopCh chan struct{}
+	running   bool
+	port      int
+	wg        sync.WaitGroup
+	udpWg     sync.WaitGroup
 
-	dnsMu    sync.Mutex
-	dnsCache map[string]dnsCacheEntry
+	dnsMu        sync.Mutex
+	dnsCache     map[string]dnsCacheEntry
+	badIPs       map[string]time.Time
+	failedIPHost map[string]failedIPMapping
 
+	enableP2P   atomic.Bool
 	activeConns atomic.Int64
 	totalConns  atomic.Int64
 	onStats     func()
@@ -138,6 +167,7 @@ type Server struct {
 type Stats struct {
 	Running     bool  `json:"running"`
 	Port        int   `json:"port"`
+	EnableP2P   bool  `json:"enableP2P"`
 	ActiveConns int64 `json:"activeConns"`
 	TotalConns  int64 `json:"totalConns"`
 }
@@ -153,12 +183,53 @@ func NewServer(log Logger) *Server {
 		dnsServers:     append([]string(nil), DefaultDNSServers...),
 		splitDelay:     20 * time.Millisecond,
 		attemptTimeout: 3 * time.Second,
+		badIPTTL:       5 * time.Minute,
 		dialFunc:       dialer.DialContext,
 		dnsCache:       make(map[string]dnsCacheEntry),
+		badIPs:         make(map[string]time.Time),
+		failedIPHost:   make(map[string]failedIPMapping),
 	}
 	s.resolveFn = s.resolveTCPDNS
 	s.fallbackResolveFn = s.resolveSystemDNS
 	return s
+}
+
+// SetEnableP2P toggles opt-in SOCKS5 UDP ASSOCIATE and P2P TCP forwarding at runtime.
+// Disabling immediately tears down any active UDP associations.
+func (s *Server) SetEnableP2P(enabled bool) {
+	s.mu.Lock()
+	var oldP2PCh chan struct{}
+	if enabled {
+		if s.p2pStopCh == nil {
+			s.p2pStopCh = make(chan struct{})
+		}
+	} else {
+		oldP2PCh = s.p2pStopCh
+		s.p2pStopCh = nil
+	}
+	s.enableP2P.Store(enabled)
+	s.mu.Unlock()
+	if oldP2PCh != nil {
+		close(oldP2PCh)
+	}
+	s.notifyStats()
+}
+
+// EnableP2P reports whether opt-in SOCKS5 UDP / P2P forwarding is currently enabled.
+func (s *Server) EnableP2P() bool {
+	return s.enableP2P.Load()
+}
+
+func (s *Server) p2pStopChannel() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.enableP2P.Load() {
+		return nil
+	}
+	if s.p2pStopCh == nil {
+		s.p2pStopCh = make(chan struct{})
+	}
+	return s.p2pStopCh
 }
 
 // SetStatsHook sets an optional callback triggered when connection counts change.
@@ -191,7 +262,9 @@ func (s *Server) Start(port int) error {
 		return fmt.Errorf("无法监听 %s: %w", addr, err)
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
+	stopCh := make(chan struct{})
 	s.listener = ln
+	s.stopCh = stopCh
 	s.running = true
 	s.port = actualPort
 	s.wg.Add(1)
@@ -200,11 +273,11 @@ func (s *Server) Start(port int) error {
 	s.log.Info("UU 代理核心已启动，监听 127.0.0.1:%d", actualPort)
 	s.notifyStats()
 
-	go s.acceptLoop(ln)
+	go s.acceptLoop(ln, stopCh)
 	return nil
 }
 
-// Stop closes the listener and stops accepting new connections.
+// Stop closes the listener, tears down active UDP associations, and stops accepting new connections.
 func (s *Server) Stop() error {
 	s.mu.Lock()
 	if !s.running {
@@ -212,12 +285,18 @@ func (s *Server) Stop() error {
 		return nil
 	}
 	ln := s.listener
+	stopCh := s.stopCh
 	s.listener = nil
+	s.stopCh = nil
 	s.running = false
 	s.mu.Unlock()
 
+	if stopCh != nil {
+		close(stopCh)
+	}
 	err := ln.Close()
 	s.wg.Wait()
+	s.udpWg.Wait()
 	s.log.Info("UU 代理核心已停止")
 	s.notifyStats()
 	return err
@@ -232,12 +311,13 @@ func (s *Server) Stats() Stats {
 	return Stats{
 		Running:     running,
 		Port:        port,
+		EnableP2P:   s.enableP2P.Load(),
 		ActiveConns: s.activeConns.Load(),
 		TotalConns:  s.totalConns.Load(),
 	}
 }
 
-func (s *Server) acceptLoop(ln net.Listener) {
+func (s *Server) acceptLoop(ln net.Listener, stopCh <-chan struct{}) {
 	defer s.wg.Done()
 	for {
 		conn, err := ln.Accept()
@@ -254,11 +334,11 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			s.log.Warn("accept error: %v", err)
 			continue
 		}
-		go s.handleConn(conn)
+		go s.handleConn(conn, stopCh)
 	}
 }
 
-func (s *Server) handleConn(client net.Conn) {
+func (s *Server) handleConn(client net.Conn, stopCh <-chan struct{}) {
 	defer client.Close()
 	s.activeConns.Add(1)
 	s.totalConns.Add(1)
@@ -275,7 +355,7 @@ func (s *Server) handleConn(client net.Conn) {
 		return
 	}
 	if peeked[0] == 0x05 {
-		s.handleSOCKS5(client, reader)
+		s.handleSOCKS5(client, reader, stopCh)
 		return
 	}
 	s.handleHTTPConnect(client, reader)
@@ -329,7 +409,7 @@ func (s *Server) handleHTTPConnect(client net.Conn, reader *bufio.Reader) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	upstream, ip, err := s.dialUpstream(ctx, host, port)
+	upstream, ip, err := s.dialUpstream(ctx, host, port, false)
 	cancel()
 	if err != nil {
 		if errors.Is(err, errDNSFailed) {
@@ -353,7 +433,7 @@ func (s *Server) handleHTTPConnect(client net.Conn, reader *bufio.Reader) {
 	relay(reader, client, upstream)
 }
 
-func (s *Server) handleSOCKS5(client net.Conn, reader *bufio.Reader) {
+func (s *Server) handleSOCKS5(client net.Conn, reader *bufio.Reader, stopCh <-chan struct{}) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(reader, hdr[:]); err != nil {
 		return
@@ -421,21 +501,41 @@ func (s *Server) handleSOCKS5(client net.Conn, reader *bufio.Reader) {
 	}
 	port := int(binary.BigEndian.Uint16(portBuf[:]))
 
-	var permitted bool
-	if addr, err := netip.ParseAddr(host); err == nil {
-		permitted = IsGlobalIP(addr)
-	} else {
-		permitted = AllowedHost(host)
+	if version != 0x05 {
+		_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
 	}
 
-	if version != 0x05 || command != 0x01 || !permitted || port != 443 {
+	p2p := s.EnableP2P()
+	if command == 0x03 { // UDP ASSOCIATE
+		if !p2p {
+			s.log.Warn("拒绝 SOCKS5 UDP ASSOCIATE（P2P 模式未开启）")
+			_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		s.handleSOCKS5UDPAssociate(client, reader, stopCh)
+		return
+	}
+
+	var permitted bool
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if p2p {
+			permitted = IsP2PAllowedIP(addr) && port >= 1 && port <= 65535
+		} else {
+			permitted = addr.Is4() && IsGlobalIP(addr) && port == 443
+		}
+	} else {
+		permitted = AllowedHost(host) && port == 443
+	}
+
+	if command != 0x01 || !permitted {
 		s.log.Warn("拒绝 SOCKS5 host=%s port=%d", host, port)
 		_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	upstream, ip, err := s.dialUpstream(ctx, host, port)
+	upstream, ip, err := s.dialUpstream(ctx, host, port, p2p)
 	cancel()
 	if err != nil {
 		if errors.Is(err, errDNSFailed) {
@@ -453,12 +553,287 @@ func (s *Server) handleSOCKS5(client net.Conn, reader *bufio.Reader) {
 		return
 	}
 
-	if err := ForwardInitial(reader, client, upstream, s.splitDelay); err != nil {
-		s.log.Warn("SOCKS5 初始握手转发失败 host=%s err=%v", host, err)
+	if port == 443 {
+		if err := ForwardInitial(reader, client, upstream, s.splitDelay); err != nil {
+			s.log.Warn("SOCKS5 初始握手转发失败 host=%s err=%v", host, err)
+			return
+		}
+	}
+	s.log.Info("SOCKS5 已建立隧道 host=%s ip=%s port=%d", host, ip, port)
+	relay(reader, client, upstream)
+}
+
+func (s *Server) handleSOCKS5UDPAssociate(client net.Conn, reader *bufio.Reader, stopCh <-chan struct{}) {
+	p2pStopCh := s.p2pStopChannel()
+	if p2pStopCh == nil {
+		_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	s.log.Info("SOCKS5 已建立隧道 host=%s ip=%s", host, ip)
-	relay(reader, client, upstream)
+	if stopCh != nil {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+	}
+
+	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		s.log.Warn("SOCKS5 UDP 本地监听失败: %v", err)
+		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	remoteUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		_ = localUDP.Close()
+		s.log.Warn("SOCKS5 UDP 出站监听失败: %v", err)
+		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	bindPort := localUDP.LocalAddr().(*net.UDPAddr).Port
+	resp := []byte{
+		0x05, 0x00, 0x00, 0x01,
+		127, 0, 0, 1,
+		byte(bindPort >> 8), byte(bindPort & 0xff),
+	}
+	if _, err := client.Write(resp); err != nil {
+		_ = localUDP.Close()
+		_ = remoteUDP.Close()
+		return
+	}
+
+	_ = client.SetDeadline(time.Time{})
+	s.log.Info("SOCKS5 UDP ASSOCIATE 已建立 local=127.0.0.1:%d", bindPort)
+
+	s.udpWg.Add(1)
+	defer s.udpWg.Done()
+
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	closeAll := func() {
+		closeOnce.Do(func() {
+			close(done)
+			_ = localUDP.Close()
+			_ = remoteUDP.Close()
+			_ = client.Close()
+		})
+	}
+	defer closeAll()
+
+	go func() {
+		select {
+		case <-stopCh:
+			closeAll()
+		case <-p2pStopCh:
+			closeAll()
+		case <-done:
+		}
+	}()
+
+	var clientAddr atomic.Pointer[net.UDPAddr]
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	const (
+		udpIdleTimeout = 300 * time.Second
+		udpPollWindow  = 30 * time.Second
+		maxUDPPayload  = 65507
+	)
+	isClosed := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client loopback UDP -> Remote UDP
+	go func() {
+		defer wg.Done()
+		defer closeAll()
+		buf := make([]byte, 65535)
+		for {
+			_ = localUDP.SetReadDeadline(time.Now().Add(udpPollWindow))
+			n, src, err := localUDP.ReadFromUDP(buf)
+			if err != nil {
+				if isClosed() || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					if time.Since(time.Unix(0, lastActivity.Load())) >= udpIdleTimeout {
+						return
+					}
+					continue
+				}
+				// Ignore transient UDP errors (e.g. Windows WSAECONNRESET / ICMP Port Unreachable).
+				continue
+			}
+			if !s.EnableP2P() {
+				return
+			}
+			if src == nil || !src.IP.IsLoopback() {
+				continue
+			}
+			pinned := clientAddr.Load()
+			if pinned == nil {
+				cp := &net.UDPAddr{IP: append(net.IP(nil), src.IP...), Port: src.Port}
+				if clientAddr.CompareAndSwap(nil, cp) {
+					pinned = cp
+				} else {
+					pinned = clientAddr.Load()
+				}
+			}
+			if pinned.Port != src.Port || !pinned.IP.Equal(src.IP) {
+				continue
+			}
+			lastActivity.Store(time.Now().UnixNano())
+
+			host, dstPort, payload, ok := parseSOCKS5UDPPacket(buf[:n])
+			if !ok || dstPort <= 0 {
+				continue
+			}
+			dstIP, ok := s.resolveUDPDest(host)
+			if !ok {
+				continue
+			}
+			target := &net.UDPAddr{IP: dstIP, Port: dstPort}
+			if s.udpSendTargetFn != nil {
+				target = s.udpSendTargetFn(target)
+			}
+			if _, err := remoteUDP.WriteToUDP(payload, target); err != nil {
+				if isClosed() || errors.Is(err, net.ErrClosed) {
+					return
+				}
+			}
+		}
+	}()
+
+	// Remote UDP -> Client loopback UDP
+	go func() {
+		defer wg.Done()
+		defer closeAll()
+		buf := make([]byte, 65535)
+		for {
+			_ = remoteUDP.SetReadDeadline(time.Now().Add(udpPollWindow))
+			n, src, err := remoteUDP.ReadFromUDP(buf)
+			if err != nil {
+				if isClosed() || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					if time.Since(time.Unix(0, lastActivity.Load())) >= udpIdleTimeout {
+						return
+					}
+					continue
+				}
+				// Ignore transient ICMP Port Unreachable (WSAECONNRESET on Windows) during P2P probing.
+				continue
+			}
+			if !s.EnableP2P() {
+				return
+			}
+			pinned := clientAddr.Load()
+			if pinned == nil || src == nil {
+				continue
+			}
+			ip4 := src.IP.To4()
+			if ip4 == nil || n+10 > maxUDPPayload {
+				continue
+			}
+			lastActivity.Store(time.Now().UnixNano())
+			pkt := buildSOCKS5UDPPacket(ip4, src.Port, buf[:n])
+			if _, err := localUDP.WriteToUDP(pkt, pinned); err != nil {
+				if isClosed() || errors.Is(err, net.ErrClosed) {
+					return
+				}
+			}
+		}
+	}()
+
+	// RFC 1928: UDP association terminates when the TCP control connection closes.
+	_, _ = io.Copy(io.Discard, reader)
+	closeAll()
+	wg.Wait()
+}
+
+func (s *Server) resolveUDPDest(host string) (net.IP, bool) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if !IsP2PAllowedIP(addr) {
+			return nil, false
+		}
+		b := addr.As4()
+		return net.IPv4(b[0], b[1], b[2], b[3]), true
+	}
+	if !AllowedHost(host) {
+		return nil, false
+	}
+	pCtx, pCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ips, err := s.resolveFn(pCtx, host)
+	pCancel()
+	if err != nil || len(ips) == 0 {
+		if s.fallbackResolveFn != nil {
+			fCtx, fCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ips, err = s.fallbackResolveFn(fCtx, host)
+			fCancel()
+		}
+	}
+	if err != nil {
+		return nil, false
+	}
+	ips = filterGlobalIPv4(ips)
+	if len(ips) == 0 {
+		return nil, false
+	}
+	addr, err := netip.ParseAddr(ips[0])
+	if err != nil || !addr.Is4() {
+		return nil, false
+	}
+	b := addr.As4()
+	return net.IPv4(b[0], b[1], b[2], b[3]), true
+}
+
+func parseSOCKS5UDPPacket(pkt []byte) (host string, port int, payload []byte, ok bool) {
+	if len(pkt) < 10 {
+		return "", 0, nil, false
+	}
+	// RSV must be 0x0000 and FRAG must be 0x00 (fragmentation not supported per RFC 1928).
+	if pkt[0] != 0x00 || pkt[1] != 0x00 || pkt[2] != 0x00 {
+		return "", 0, nil, false
+	}
+	switch pkt[3] {
+	case 0x01: // IPv4
+		if len(pkt) < 10 {
+			return "", 0, nil, false
+		}
+		addr := netip.AddrFrom4([4]byte{pkt[4], pkt[5], pkt[6], pkt[7]})
+		port = int(binary.BigEndian.Uint16(pkt[8:10]))
+		return addr.String(), port, pkt[10:], true
+	case 0x03: // Domain
+		dlen := int(pkt[4])
+		if dlen == 0 || len(pkt) < 5+dlen+2 {
+			return "", 0, nil, false
+		}
+		host = strings.TrimSuffix(strings.ToLower(string(pkt[5:5+dlen])), ".")
+		port = int(binary.BigEndian.Uint16(pkt[5+dlen : 7+dlen]))
+		return host, port, pkt[7+dlen:], true
+	default:
+		return "", 0, nil, false
+	}
+}
+
+func buildSOCKS5UDPPacket(ip4 net.IP, port int, payload []byte) []byte {
+	pkt := make([]byte, 10+len(payload))
+	pkt[3] = 0x01
+	copy(pkt[4:8], ip4[:4])
+	binary.BigEndian.PutUint16(pkt[8:10], uint16(port))
+	copy(pkt[10:], payload)
+	return pkt
 }
 
 // ForwardInitial reads the first TLS handshake record (0x16) and splits its
@@ -592,13 +967,26 @@ func readLineLimited(r *bufio.Reader, maxLen int) (string, error) {
 	}
 }
 
-func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.Conn, string, error) {
+func (s *Server) dialUpstream(ctx context.Context, host string, port int, enableP2P bool) (net.Conn, string, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
-		if !addr.Is4() || !IsGlobalIP(addr) {
+		allowed := addr.Is4() && IsGlobalIP(addr)
+		if enableP2P {
+			allowed = IsP2PAllowedIP(addr)
+		}
+		if !allowed {
 			return nil, "", fmt.Errorf("%w: non-global or IPv6 upstream is not supported", errDNSFailed)
 		}
 		ip := addr.String()
+		// If the client dialed a literal IPv4:443 that was already observed as an unreachable
+		// node of an allowed UU domain (e.g. client-side HTTPDNS/local DNS), fail over via
+		// that domain's healthy resolved IPs while keeping end-to-end TLS verification intact.
+		if port == 443 {
+			if mappedHost, ok := s.lookupFailedIPHost(ip); ok {
+				s.log.Info("字面 IP 命中已失效节点，按域名回退连接 ip=%s host=%s", ip, mappedHost)
+				return s.dialUpstream(ctx, mappedHost, port, false)
+			}
+		}
 		conn, derr := s.dialAttempt(ctx, ip, port)
 		if derr != nil {
 			return nil, "", derr
@@ -608,6 +996,7 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 
 	ips, dnsErr := s.resolveFn(ctx, host)
 	tried := make(map[string]struct{}, len(ips))
+	var deferredBad []string
 	var lastDialErr error
 
 	if dnsErr == nil {
@@ -615,25 +1004,31 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 		if len(ips) == 0 {
 			dnsErr = errors.New("DNS no public IPv4 address")
 		} else {
-			// Reserve time for fallback resolution & dialing when multiple primary IPs fail.
-			primaryCtx := ctx
-			var primaryCancel context.CancelFunc
-			if s.fallbackResolveFn != nil && s.attemptTimeout > 0 {
-				primaryCtx, primaryCancel = context.WithTimeout(ctx, s.attemptTimeout*2)
+			good, bad := s.partitionGoodBad(ips)
+			deferredBad = append(deferredBad, bad...)
+			if len(good) > 0 {
+				// Reserve time for fallback resolution & dialing when multiple primary IPs fail.
+				primaryCtx := ctx
+				var primaryCancel context.CancelFunc
+				if s.fallbackResolveFn != nil && s.attemptTimeout > 0 {
+					primaryCtx, primaryCancel = context.WithTimeout(ctx, s.attemptTimeout*2)
+				}
+				conn, ip, derr := s.tryDialIPs(primaryCtx, good, port, tried, host)
+				if primaryCancel != nil {
+					primaryCancel()
+				}
+				if derr == nil {
+					s.promoteCachedIP(host, ip)
+					return conn, ip, nil
+				}
+				if !errors.Is(derr, errNoUntriedIP) {
+					lastDialErr = derr
+				}
 			}
-			conn, ip, derr := s.tryDialIPs(primaryCtx, ips, port, tried)
-			if primaryCancel != nil {
-				primaryCancel()
-			}
-			if derr == nil {
-				s.promoteCachedIP(host, ip)
-				return conn, ip, nil
-			}
-			lastDialErr = derr
 		}
 	}
 
-	// Primary candidates failed to connect or primary DNS failed: evict stale cache
+	// Primary candidates failed, are cooling down, or primary DNS failed: evict stale cache
 	// and fall back to remaining resolvers / system DNS to discover reachable public IPv4s.
 	s.evictCachedHost(host)
 	if s.fallbackResolveFn != nil {
@@ -644,13 +1039,17 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 		if fbErr == nil {
 			fbIPs = filterGlobalIPv4(fbIPs)
 			if len(fbIPs) > 0 {
-				conn, ip, derr := s.tryDialIPs(ctx, fbIPs, port, tried)
-				if derr == nil {
-					s.cacheHostIPs(host, reorderFirst(fbIPs, ip), 60)
-					return conn, ip, nil
-				}
-				if !errors.Is(derr, errNoUntriedIP) {
-					lastDialErr = derr
+				fbGood, fbBad := s.partitionGoodBad(fbIPs)
+				deferredBad = append(deferredBad, fbBad...)
+				if len(fbGood) > 0 {
+					conn, ip, derr := s.tryDialIPs(ctx, fbGood, port, tried, host)
+					if derr == nil {
+						s.cacheHostIPs(host, reorderFirst(fbGood, ip), 300)
+						return conn, ip, nil
+					}
+					if !errors.Is(derr, errNoUntriedIP) {
+						lastDialErr = derr
+					}
 				}
 			} else if dnsErr != nil {
 				dnsErr = fmt.Errorf("%v; fallback DNS no public IPv4 address", dnsErr)
@@ -663,13 +1062,26 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 		}
 	}
 
+	// Last resort: if all non-cooling-down candidates failed or were empty, still retry
+	// cooling-down IPs so a recovered endpoint is never permanently locked out.
+	if len(deferredBad) > 0 {
+		conn, ip, derr := s.tryDialIPs(ctx, deferredBad, port, tried, host)
+		if derr == nil {
+			s.cacheHostIPs(host, []string{ip}, 300)
+			return conn, ip, nil
+		}
+		if !errors.Is(derr, errNoUntriedIP) {
+			lastDialErr = derr
+		}
+	}
+
 	if lastDialErr != nil {
 		return nil, "", lastDialErr
 	}
 	return nil, "", fmt.Errorf("%w: %v", errDNSFailed, dnsErr)
 }
 
-func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried map[string]struct{}) (net.Conn, string, error) {
+func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried map[string]struct{}, host string) (net.Conn, string, error) {
 	var lastErr error
 	attempted := false
 	for _, ip := range ips {
@@ -686,7 +1098,11 @@ func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried m
 		attempted = true
 		conn, err := s.dialAttempt(ctx, ip, port)
 		if err == nil {
+			s.clearBadIP(ip)
 			return conn, ip, nil
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.markBadIP(ip, host)
 		}
 		lastErr = err
 	}
@@ -781,11 +1197,70 @@ func (s *Server) evictCachedHost(host string) {
 	s.dnsMu.Unlock()
 }
 
+func (s *Server) markBadIP(ip, host string) {
+	if s.badIPTTL <= 0 {
+		return
+	}
+	exp := time.Now().Add(s.badIPTTL)
+	s.dnsMu.Lock()
+	if s.badIPs == nil {
+		s.badIPs = make(map[string]time.Time)
+	}
+	s.badIPs[ip] = exp
+	if host != "" && AllowedHost(host) {
+		if s.failedIPHost == nil {
+			s.failedIPHost = make(map[string]failedIPMapping)
+		}
+		s.failedIPHost[ip] = failedIPMapping{host: host, expiresAt: exp}
+	}
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) clearBadIP(ip string) {
+	s.dnsMu.Lock()
+	delete(s.badIPs, ip)
+	delete(s.failedIPHost, ip)
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) lookupFailedIPHost(ip string) (string, bool) {
+	now := time.Now()
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	m, ok := s.failedIPHost[ip]
+	if !ok {
+		return "", false
+	}
+	if !m.expiresAt.After(now) {
+		delete(s.failedIPHost, ip)
+		return "", false
+	}
+	return m.host, true
+}
+
+func (s *Server) partitionGoodBad(ips []string) (good, bad []string) {
+	now := time.Now()
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	for _, ip := range ips {
+		if exp, ok := s.badIPs[ip]; ok {
+			if exp.After(now) {
+				bad = append(bad, ip)
+				continue
+			}
+			delete(s.badIPs, ip)
+		}
+		good = append(good, ip)
+	}
+	return good, bad
+}
+
 func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, error) {
 	var collected []string
 	var lastErr error
 
-	// Query secondary TCP DNS servers first (bypasses stale OS DNS cache and broken UDP DNS).
+	// Query secondary TCP DNS servers first; stop as soon as a server returns at least
+	// one non-cooling-down public IPv4 so unreachable resolvers (e.g. 119.29.29.29) are skipped.
 	if len(s.dnsServers) > 1 {
 		var qidBuf [2]byte
 		if _, err := rand.Read(qidBuf[:]); err == nil {
@@ -800,6 +1275,10 @@ func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, e
 					cancel()
 					if err == nil {
 						collected = append(collected, ips...)
+						good, _ := s.partitionGoodBad(filterGlobalIPv4(collected))
+						if len(good) > 0 {
+							return good, nil
+						}
 					} else {
 						lastErr = err
 					}
@@ -808,7 +1287,7 @@ func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, e
 		}
 	}
 
-	// Also consult OS system resolver as an additional source.
+	// Consult OS system resolver only if secondary TCP DNS servers yielded no fresh candidate.
 	if ctx.Err() == nil {
 		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		addrs, err := net.DefaultResolver.LookupNetIP(rCtx, "ip4", host)

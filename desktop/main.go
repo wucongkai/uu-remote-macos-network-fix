@@ -20,9 +20,9 @@ func main() {
 	err := wails.Run(&options.App{
 		Title:             "UU 连接助手",
 		Width:             560,
-		Height:            410,
+		Height:            440,
 		MinWidth:          500,
-		MinHeight:         380,
+		MinHeight:         410,
 		HideWindowOnClose: true,
 		BackgroundColour:  &options.RGBA{R: 245, G: 245, B: 247, A: 1},
 		AssetServer: &assetserver.Options{

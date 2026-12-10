@@ -51,6 +51,7 @@ UU 远程
 - **关闭窗口后台常驻**：点击关闭按钮（×）后，窗口隐藏，本机适配服务继续运行。单击 **macOS 顶部菜单栏图标** 或 **Windows 右下角系统托盘图标** 即可唤回原窗口。右键单击同一图标（macOS 也可按住 Control 单击）可打开菜单，切换服务或退出应用。macOS 也可通过 Dock 图标重新打开窗口。
 - **一键检测连接**：直接通过本机 SOCKS5 代理探测 `https://api.nrd.nie.163.com/` 并验证 TLS 证书
 - **登录时自动启动**：支持一键开启/关闭开机自启（macOS 写入 `~/Library/LaunchAgents`，Windows 写入 `HKCU\...\Run`）
+- **可选 SOCKS5 UDP / P2P 转发模式（默认关闭）**：若远控画面因退回 TCP 中转出现卡顿，可在主界面手动勾选「启用 SOCKS5 UDP / P2P 转发」，支持 RFC 1928 `UDP ASSOCIATE` 与局域网/公网 P2P 端口转发（实时生效，仍仅监听 `127.0.0.1` 且严格拒绝回环/链路本地/IPv6 目标）
 - **快捷操作**：支持一键打开 UU 远程，并在“使用说明”弹窗内查看代理填写步骤、实时日志及打开日志目录
 
 在 UU 远程 → 设置 → 网络代理 中填写：
@@ -108,6 +109,8 @@ cd uu-remote-macos-network-fix
 python3 uu_connection_proxy.py --port 17891 --log /absolute/path/connection.log
 ```
 
+如需在命令行版手动开启可选的 SOCKS5 UDP / P2P 转发模式（默认关闭），可追加 `--enable-p2p` 参数。
+
 日志父目录必须已存在。指定日志文件时使用轮转，单文件最大约 512 KiB，保留两份历史文件；日志记录目标域名/IP、协议和连接状态，不记录账号密码或报文正文。
 
 ## 验证
@@ -157,7 +160,7 @@ rm "$HOME/Library/LaunchAgents/local.uuremote.connection-repair.plist"
 ## 范围与限制
 
 - 本脚本主要针对**杭州电子科技大学校园网**下 UU 远程无法连接的问题，其他网络环境不一定需要或适用。
-- 只建立到目标 `443` 端口的 TCP 隧道，不支持 UDP 转发、SOCKS5 UDP ASSOCIATE 或 IPv6 上游解析。
+- 默认模式下只建立到目标 `443` 端口的 TCP 隧道，不支持 UDP 转发、SOCKS5 UDP ASSOCIATE 或 IPv6 上游解析。若手动开启可选的「SOCKS5 UDP / P2P 转发模式」（桌面端勾选或命令行 `--enable-p2p`），则会额外放行 SOCKS5 `UDP ASSOCIATE` 与面向公网/RFC 1918 私网/CGNAT IPv4 的非 443 端口（仍始终仅监听 `127.0.0.1`，严格拒绝回环、链路本地、保留段及 IPv6，且域名白名单与 TLS 端到端校验不变）。
 - 域名请求限定在 `163.com`、`netease.com`、`gameviewer.com`、`126.net`、`127.net` 及其子域。这些后缀范围比 UU 本身更广。
 - SOCKS5 也允许客户端直接请求公开 IP 的 `443` 端口；字面私有/回环地址会被拒绝。因此不能将它理解成严格按 UU 应用身份隔离的代理。
 - 本机代理不需要认证，本机其他进程也可以访问。不要将监听地址改为 `0.0.0.0` 后直接对外暴露。

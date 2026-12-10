@@ -325,7 +325,7 @@ func TestDialUpstreamFailoverAcrossMultiIPAndPromotesCache(t *testing.T) {
 		return c1, nil
 	}
 
-	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if err != nil {
 		t.Fatalf("dialUpstream failed: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestDialUpstreamFailoverAcrossMultiIPAndPromotesCache(t *testing.T) {
 
 	// Next dial should try promoted IP 8.8.8.8 first.
 	dialed = nil
-	conn2, ip2, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	conn2, ip2, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if err != nil {
 		t.Fatalf("second dialUpstream failed: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestDialUpstreamFallsBackToSystemDNSWhenPrimaryIPUnreachable(t *testing.T) 
 		return c1, nil
 	}
 
-	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if err != nil {
 		t.Fatalf("dialUpstream fallback failed: %v", err)
 	}
@@ -400,7 +400,7 @@ func TestDialUpstreamFallsBackToSystemDNSWhenPrimaryIPUnreachable(t *testing.T) 
 
 	// Next dial should hit cached fallback IP directly without dialing dead IP again.
 	dialed = nil
-	conn2, ip2, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	conn2, ip2, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if err != nil {
 		t.Fatalf("second dialUpstream failed: %v", err)
 	}
@@ -431,7 +431,7 @@ func TestDialUpstreamFallsBackToSystemDNSWhenPrimaryDNSFails(t *testing.T) {
 		return c1, nil
 	}
 
-	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if err != nil {
 		t.Fatalf("dialUpstream failed: %v", err)
 	}
@@ -456,7 +456,7 @@ func TestDialUpstreamRejectsNonGlobalFallbackIPs(t *testing.T) {
 		return nil, errors.New("must not dial non-global IP")
 	}
 
-	_, _, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	_, _, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if !errors.Is(err, errDNSFailed) {
 		t.Fatalf("expected errDNSFailed, got %v", err)
 	}
@@ -480,7 +480,7 @@ func TestDialUpstreamSkipsDuplicateFallbackIPAndRejectsLiteralPrivateIP(t *testi
 		return nil, errors.New("i/o timeout")
 	}
 
-	_, _, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443)
+	_, _, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
 	if err == nil || errors.Is(err, errDNSFailed) {
 		t.Fatalf("expected dial error (not DNS error), got %v", err)
 	}
@@ -489,7 +489,7 @@ func TestDialUpstreamSkipsDuplicateFallbackIPAndRejectsLiteralPrivateIP(t *testi
 	}
 
 	// Literal private IPv4 must be rejected even if dialUpstream is called directly.
-	if _, _, err := srv.dialUpstream(context.Background(), "127.0.0.1", 443); !errors.Is(err, errDNSFailed) {
+	if _, _, err := srv.dialUpstream(context.Background(), "127.0.0.1", 443, false); !errors.Is(err, errDNSFailed) {
 		t.Fatalf("expected literal loopback rejection, got %v", err)
 	}
 }
@@ -551,6 +551,352 @@ func TestSOCKS5ErrorCodesDistinguishDNSAndDialFailure(t *testing.T) {
 
 	runCase("dns-fail", true, 0x04)
 	runCase("dial-fail", false, 0x05)
+}
+
+func TestDialUpstreamSkipsCoolingDownDeadIPAndRetriesOnRecovery(t *testing.T) {
+	srv := NewServer(nil)
+	srv.attemptTimeout = time.Second
+	srv.badIPTTL = 5 * time.Minute
+	srv.resolveFn = func(ctx context.Context, host string) ([]string, error) {
+		return []string{"123.58.184.232"}, nil
+	}
+	fallbackIPs := []string{"60.188.233.97"}
+	srv.fallbackResolveFn = func(ctx context.Context, host string) ([]string, error) {
+		return fallbackIPs, nil
+	}
+
+	var dialed []string
+	failPrimary := true
+	srv.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if addr == "123.58.184.232:443" && failPrimary {
+			return nil, errors.New("i/o timeout")
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	// First dial hits dead IP, marks it bad, falls back to 60.188.233.97.
+	conn, ip, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
+	if err != nil || ip != "60.188.233.97" {
+		t.Fatalf("first dial failed: ip=%s err=%v", ip, err)
+	}
+	_ = conn.Close()
+	if len(dialed) != 2 || dialed[0] != "123.58.184.232:443" || dialed[1] != "60.188.233.97:443" {
+		t.Fatalf("unexpected first dial sequence: %v", dialed)
+	}
+
+	// Simulate DNS cache expiry: dead IP is still cooling down, so it must be skipped without dialing!
+	srv.evictCachedHost("api.nrd.nie.163.com")
+	dialed = nil
+	conn2, ip2, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
+	if err != nil || ip2 != "60.188.233.97" {
+		t.Fatalf("second dial after cache expiry failed: ip=%s err=%v", ip2, err)
+	}
+	_ = conn2.Close()
+	if len(dialed) != 1 || dialed[0] != "60.188.233.97:443" {
+		t.Fatalf("expected cooling-down dead IP to be skipped, got dialed=%v", dialed)
+	}
+
+	// Literal dead IPv4:443 learned from api.nrd.nie.163.com must fail over via healthy domain IP.
+	dialed = nil
+	connLit, ipLit, err := srv.dialUpstream(context.Background(), "123.58.184.232", 443, true)
+	if err != nil || ipLit != "60.188.233.97" {
+		t.Fatalf("literal dead IP failover failed: ip=%s err=%v", ipLit, err)
+	}
+	_ = connLit.Close()
+	if len(dialed) != 1 || dialed[0] != "60.188.233.97:443" {
+		t.Fatalf("expected literal dead IP to redirect to healthy IP, got dialed=%v", dialed)
+	}
+
+	// Last-resort recovery: if fallback has no other IP and primary recovered, deferred bad IP is still retried.
+	srv.evictCachedHost("api.nrd.nie.163.com")
+	fallbackIPs = nil
+	failPrimary = false
+	dialed = nil
+	conn3, ip3, err := srv.dialUpstream(context.Background(), "api.nrd.nie.163.com", 443, false)
+	if err != nil || ip3 != "123.58.184.232" {
+		t.Fatalf("expected last-resort recovery of cooled-down IP, got ip=%s err=%v", ip3, err)
+	}
+	_ = conn3.Close()
+	if len(dialed) != 1 || dialed[0] != "123.58.184.232:443" {
+		t.Fatalf("unexpected recovery dial sequence: %v", dialed)
+	}
+}
+
+func TestIsP2PAllowedIP(t *testing.T) {
+	allowed := []string{"1.1.1.1", "10.28.186.166", "172.16.0.5", "192.168.1.10", "100.64.0.1"}
+	for _, s := range allowed {
+		if !IsP2PAllowedIP(netip.MustParseAddr(s)) {
+			t.Fatalf("expected %s to be allowed in P2P mode", s)
+		}
+	}
+	rejected := []string{"127.0.0.1", "169.254.1.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "2001:4860:4860::8888"}
+	for _, s := range rejected {
+		if IsP2PAllowedIP(netip.MustParseAddr(s)) {
+			t.Fatalf("expected %s to be rejected in P2P mode", s)
+		}
+	}
+}
+
+func TestSOCKS5UDPAndP2PRejectedByDefault(t *testing.T) {
+	srv := NewServer(nil)
+	srv.splitDelay = 0
+	var dialed atomic.Bool
+	srv.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed.Store(true)
+		return nil, errors.New("should not dial")
+	}
+	if err := srv.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	checkRejected := func(name string, req []byte) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoa(srv.Stats().Port)), 2*time.Second)
+		if err != nil {
+			t.Fatalf("%s: dial proxy: %v", name, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Write([]byte{0x05, 0x01, 0x00})
+		var greet [2]byte
+		if _, err := io.ReadFull(conn, greet[:]); err != nil || greet != [2]byte{0x05, 0x00} {
+			t.Fatalf("%s: greet failed: %v %x", name, err, greet)
+		}
+		_, _ = conn.Write(req)
+		var resp [10]byte
+		if _, err := io.ReadFull(conn, resp[:]); err != nil {
+			t.Fatalf("%s: read resp: %v", name, err)
+		}
+		if resp[0] != 0x05 || resp[1] != 0x02 {
+			t.Fatalf("%s: expected 0x05 0x02 rejection, got %x", name, resp[:2])
+		}
+	}
+
+	// UDP ASSOCIATE (CMD=0x03)
+	checkRejected("udp-associate-default", []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	// Private IP + non-443 port (10.28.186.166:52146)
+	checkRejected("p2p-lan-default", []byte{0x05, 0x01, 0x00, 0x01, 10, 28, 186, 166, 0xcb, 0xb2})
+	if dialed.Load() {
+		t.Fatal("upstream dial must not be invoked when P2P mode is disabled")
+	}
+}
+
+func TestSOCKS5P2PConnectDirectRelayAndLoopbackRejection(t *testing.T) {
+	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstreamLn.Close()
+
+	// Mock P2P peer: echoes raw bytes (starts with 0x16 to prove non-443 skips TLS split!)
+	rawPayload := []byte{0x16, 0x03, 0x01, 0x00, 0x04, 'P', '2', 'P', '!'}
+	gotCh := make(chan []byte, 1)
+	go func() {
+		uconn, err := upstreamLn.Accept()
+		if err != nil {
+			return
+		}
+		defer uconn.Close()
+		_ = uconn.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, len(rawPayload))
+		if _, err := io.ReadFull(uconn, buf); err != nil {
+			return
+		}
+		gotCh <- buf
+		_, _ = uconn.Write([]byte("P2P_OK"))
+	}()
+
+	srv := NewServer(nil)
+	srv.SetEnableP2P(true)
+	srv.splitDelay = 0
+	var dialedAddr string
+	srv.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialedAddr = addr
+		return net.DialTimeout("tcp", upstreamLn.Addr().String(), 2*time.Second)
+	}
+	if err := srv.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	// 1. Loopback must STILL be rejected even with P2P enabled.
+	cBad, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoa(srv.Stats().Port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cBad.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = cBad.Write([]byte{0x05, 0x01, 0x00})
+	var greet [2]byte
+	_, _ = io.ReadFull(cBad, greet[:])
+	_, _ = cBad.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0xcb, 0xb2})
+	var respBad [10]byte
+	_, _ = io.ReadFull(cBad, respBad[:])
+	_ = cBad.Close()
+	if respBad[1] != 0x02 {
+		t.Fatalf("loopback must remain rejected in P2P mode, got 0x%02x", respBad[1])
+	}
+
+	// 2. Private LAN P2P target 10.28.186.166:52146 must succeed with direct raw relay.
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoa(srv.Stats().Port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = conn.Write([]byte{0x05, 0x01, 0x00})
+	_, _ = io.ReadFull(conn, greet[:])
+	_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 10, 28, 186, 166, 0xcb, 0xb2})
+	var resp [10]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil || resp[1] != 0x00 {
+		t.Fatalf("P2P connect failed: %v %x", err, resp)
+	}
+	if _, err := conn.Write(rawPayload); err != nil {
+		t.Fatal(err)
+	}
+	got := <-gotCh
+	if !bytes.Equal(got, rawPayload) {
+		t.Fatalf("non-443 P2P payload was modified: got %x want %x", got, rawPayload)
+	}
+	if dialedAddr != "10.28.186.166:52146" {
+		t.Fatalf("unexpected dialedAddr=%s", dialedAddr)
+	}
+	reply := make([]byte, len("P2P_OK"))
+	if _, err := io.ReadFull(conn, reply); err != nil || string(reply) != "P2P_OK" {
+		t.Fatalf("unexpected P2P reply: %v %q", err, string(reply))
+	}
+}
+
+func TestSOCKS5UDPAssociateRelayAndSecurity(t *testing.T) {
+	// Mock UDP echo server on loopback.
+	echoConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoConn.Close()
+	echoAddr := echoConn.LocalAddr().(*net.UDPAddr)
+
+	var echoedCount atomic.Int32
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, src, err := echoConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			echoedCount.Add(1)
+			_, _ = echoConn.WriteToUDP(append([]byte("ECHO:"), buf[:n]...), src)
+		}
+	}()
+
+	srv := NewServer(nil)
+	srv.SetEnableP2P(true)
+	srv.udpSendTargetFn = func(dst *net.UDPAddr) *net.UDPAddr {
+		return echoAddr
+	}
+	if err := srv.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	tcpConn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoa(srv.Stats().Port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConn.Close()
+	_ = tcpConn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00})
+	var greet [2]byte
+	if _, err := io.ReadFull(tcpConn, greet[:]); err != nil || greet != [2]byte{0x05, 0x00} {
+		t.Fatalf("greet failed: %v %x", err, greet)
+	}
+	_, _ = tcpConn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	var resp [10]byte
+	if _, err := io.ReadFull(tcpConn, resp[:]); err != nil || resp[1] != 0x00 {
+		t.Fatalf("UDP ASSOCIATE failed: %v %x", err, resp)
+	}
+	relayPort := int(binary.BigEndian.Uint16(resp[8:10]))
+	if relayPort <= 0 {
+		t.Fatalf("invalid relay port: %d", relayPort)
+	}
+
+	clientUDP, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: relayPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+	_ = clientUDP.SetDeadline(time.Now().Add(2 * time.Second))
+
+	// 1. Disallowed loopback target & fragmented packet must be dropped (not forwarded).
+	badLoopback := buildSOCKS5UDPPacket(net.IPv4(127, 0, 0, 1).To4(), 52146, []byte("BAD_LOOPBACK"))
+	_, _ = clientUDP.Write(badLoopback)
+	badFrag := buildSOCKS5UDPPacket(net.IPv4(10, 28, 186, 166).To4(), 52146, []byte("BAD_FRAG"))
+	badFrag[2] = 0x01 // FRAG != 0
+	_, _ = clientUDP.Write(badFrag)
+
+	// 2. Valid P2P UDP packet to 10.28.186.166:52146 must be relayed and echoed back.
+	goodPkt := buildSOCKS5UDPPacket(net.IPv4(10, 28, 186, 166).To4(), 52146, []byte("HELLO_UDP"))
+	if _, err := clientUDP.Write(goodPkt); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	n, err := clientUDP.Read(buf)
+	if err != nil {
+		t.Fatalf("read UDP echo failed: %v", err)
+	}
+	_, _, payload, ok := parseSOCKS5UDPPacket(buf[:n])
+	if !ok || string(payload) != "ECHO:HELLO_UDP" {
+		t.Fatalf("unexpected UDP echo payload: ok=%v payload=%q", ok, string(payload))
+	}
+	if echoedCount.Load() != 1 {
+		t.Fatalf("expected only 1 valid datagram forwarded, got %d", echoedCount.Load())
+	}
+
+	// 3. Domain UDP (ATYP=0x03): disallowed domain must be dropped; allowed domain must resolve & relay.
+	srv.resolveFn = func(ctx context.Context, host string) ([]string, error) {
+		return []string{"114.114.114.114"}, nil
+	}
+	badDomain := append([]byte{0x00, 0x00, 0x00, 0x03, byte(len("example.com"))}, []byte("example.com")...)
+	badDomain = append(badDomain, 0x01, 0xbb)
+	badDomain = append(badDomain, []byte("BAD_DOMAIN")...)
+	_, _ = clientUDP.Write(badDomain)
+
+	goodDomainHost := "relay.nrd.nie.163.com"
+	goodDomain := append([]byte{0x00, 0x00, 0x00, 0x03, byte(len(goodDomainHost))}, []byte(goodDomainHost)...)
+	goodDomain = append(goodDomain, 0x01, 0xbb)
+	goodDomain = append(goodDomain, []byte("HELLO_DOM")...)
+	if _, err := clientUDP.Write(goodDomain); err != nil {
+		t.Fatal(err)
+	}
+	n, err = clientUDP.Read(buf)
+	if err != nil {
+		t.Fatalf("read domain UDP echo failed: %v", err)
+	}
+	_, _, payload, ok = parseSOCKS5UDPPacket(buf[:n])
+	if !ok || string(payload) != "ECHO:HELLO_DOM" {
+		t.Fatalf("unexpected domain UDP echo payload: ok=%v payload=%q", ok, string(payload))
+	}
+	if echoedCount.Load() != 2 {
+		t.Fatalf("expected 2 valid datagrams forwarded, got %d", echoedCount.Load())
+	}
+
+	// 4. Disabling P2P at runtime must immediately tear down the active UDP association.
+	srv.SetEnableP2P(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.Stats().ActiveConns == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := srv.Stats().ActiveConns; got != 0 {
+		t.Fatalf("expected active UDP association to close when P2P disabled, ActiveConns=%d", got)
+	}
+	_ = tcpConn.Close()
 }
 
 func itoa(n int) string {
