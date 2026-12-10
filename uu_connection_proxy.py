@@ -4,7 +4,7 @@ import argparse, ipaddress, logging, select, socket, socketserver, struct, threa
 from logging.handlers import RotatingFileHandler
 
 ALLOWED_SUFFIXES=('163.com','netease.com','gameviewer.com','126.net','127.net')
-DNS_SERVERS=('223.5.5.5','119.29.29.29')
+DNS_SERVERS=('223.5.5.5','210.32.32.1','210.32.32.10','119.29.29.29')
 CACHE={}
 LOCK=threading.Lock()
 
@@ -24,39 +24,124 @@ def skip_name(data,pos):
   if not size:return pos
   pos+=size
 
-def resolve(host):
- try:return str(ipaddress.IPv4Address(host))
- except ValueError:pass
- now=time.monotonic()
- with LOCK:
-  saved=CACHE.get(host)
-  if saved and saved[1]>now:return saved[0]
+def filter_global_ipv4(candidates):
+ out=[]
+ for raw in candidates:
+  try:addr=ipaddress.IPv4Address(raw)
+  except ValueError:continue
+  if addr.is_global:
+   ip=str(addr)
+   if ip not in out:out.append(ip)
+ return out
+
+def query_tcp_dns_server(server,host,timeout=3):
  qid=__import__('secrets').randbits(16)
  question=b''.join(bytes([len(label)])+label.encode('ascii') for label in host.split('.'))+b'\0'+struct.pack('!HH',1,1)
  packet=struct.pack('!HHHHHH',qid,0x100,1,0,0,0)+question
+ with socket.create_connection((server,53),timeout=timeout) as s:
+  s.settimeout(timeout)
+  s.sendall(struct.pack('!H',len(packet))+packet)
+  reply=recv_exact(s,int.from_bytes(recv_exact(s,2),'big'))
+ ident,flags,qd,an,ns,ar=struct.unpack('!HHHHHH',reply[:12])
+ if ident!=qid or flags&15:raise OSError('DNS response error')
+ pos=12
+ for _ in range(qd):pos=skip_name(reply,pos)+4
+ ips=[];ttl=300
+ for _ in range(an):
+  pos=skip_name(reply,pos)
+  rtype,rclass,rttl,length=struct.unpack('!HHIH',reply[pos:pos+10]);pos+=10
+  value=reply[pos:pos+length];pos+=length
+  if rtype==1 and rclass==1 and length==4:
+   ip=socket.inet_ntoa(value)
+   if ipaddress.IPv4Address(ip).is_global:
+    if ip not in ips:ips.append(ip)
+    ttl=min(ttl,rttl)
+ if not ips:raise OSError('DNS no public IPv4 address')
+ return ips,ttl
+
+def resolve_system(host,timeout=2.0):
+ collected=[];last_err=None
+ for server in DNS_SERVERS[1:]:
+  try:
+   ips,_=query_tcp_dns_server(server,host,timeout=min(1.5,timeout))
+   collected.extend(ips)
+  except (OSError,ValueError,IndexError,struct.error) as e:last_err=e
+ result=[];err=[]
+ def worker():
+  try:
+   infos=socket.getaddrinfo(host,None,socket.AF_INET,socket.SOCK_STREAM)
+   result.extend(info[4][0] for info in infos)
+  except OSError as e:err.append(e)
+ t=threading.Thread(target=worker,daemon=True);t.start();t.join(timeout)
+ if not t.is_alive() and not err:collected.extend(result)
+ elif t.is_alive():last_err=TimeoutError('system DNS timed out')
+ elif err:last_err=err[0]
+ ips=filter_global_ipv4(collected)
+ if not ips:raise last_err or OSError('fallback DNS no public IPv4 address')
+ return ips
+
+def resolve(host):
+ now=time.monotonic()
+ with LOCK:
+  saved=CACHE.get(host)
+  if saved and saved[1]>now and saved[0]:return list(saved[0])
  last=None
  for server in DNS_SERVERS:
   try:
-   with socket.create_connection((server,53),timeout=3) as s:
-    s.sendall(struct.pack('!H',len(packet))+packet)
-    reply=recv_exact(s,int.from_bytes(recv_exact(s,2),'big'))
-   ident,flags,qd,an,ns,ar=struct.unpack('!HHHHHH',reply[:12])
-   if ident!=qid or flags&15:raise OSError('DNS response error')
-   pos=12
-   for _ in range(qd):pos=skip_name(reply,pos)+4
-   ips=[];ttl=300
-   for _ in range(an):
-    pos=skip_name(reply,pos)
-    rtype,rclass,rttl,length=struct.unpack('!HHIH',reply[pos:pos+10]);pos+=10
-    value=reply[pos:pos+length];pos+=length
-    if rtype==1 and rclass==1 and length==4:
-     ip=socket.inet_ntoa(value)
-     if ipaddress.ip_address(ip).is_global:ips.append(ip);ttl=min(ttl,rttl)
-   if not ips:raise OSError('DNS no public IPv4 address')
-   with LOCK:CACHE[host]=(ips[0],now+max(10,ttl))
-   return ips[0]
+   ips,ttl=query_tcp_dns_server(server,host,timeout=3)
+   with LOCK:CACHE[host]=(list(ips),now+max(10,min(300,ttl)))
+   return ips
   except (OSError,ValueError,IndexError,struct.error) as e:last=e
  raise OSError('TCP DNS resolution failed') from last
+
+def dial_upstream(host,port):
+ try:
+  addr=ipaddress.ip_address(host)
+ except ValueError:
+  addr=None
+ if addr is not None:
+  if addr.version!=4 or not addr.is_global:raise OSError('IPv6 or non-global upstream is not supported')
+  ip=str(addr)
+  return socket.create_connection((ip,port),timeout=3),ip
+ deadline=time.monotonic()+12.0
+ primary_deadline=time.monotonic()+6.0
+ tried=set();last_err=None;dns_err=None
+ try:ips=filter_global_ipv4(resolve(host))
+ except OSError as e:ips=[];dns_err=e
+ for ip in ips:
+  if ip in tried:continue
+  rem=min(3.0,primary_deadline-time.monotonic(),deadline-time.monotonic())
+  if rem<=0:break
+  tried.add(ip)
+  try:
+   conn=socket.create_connection((ip,port),timeout=rem)
+   with LOCK:
+    saved=CACHE.get(host)
+    if saved and ip in saved[0] and saved[0][0]!=ip:
+     CACHE[host]=([ip]+[x for x in saved[0] if x!=ip],saved[1])
+   return conn,ip
+  except OSError as e:last_err=e
+ with LOCK:CACHE.pop(host,None)
+ rem=deadline-time.monotonic()
+ if rem>0:
+  logging.info('primary candidates failed, falling back to system DNS host=%s',host)
+  try:fb_ips=filter_global_ipv4(resolve_system(host,timeout=min(2.0,rem)))
+  except OSError as e:
+   logging.warning('system DNS fallback failed host=%s error=%s',host,type(e).__name__)
+   fb_ips=[]
+   if dns_err is not None:dns_err=OSError(f'{dns_err}; fallback: {e}')
+   else:dns_err=e
+  for ip in fb_ips:
+   if ip in tried:continue
+   rem=min(3.0,deadline-time.monotonic())
+   if rem<=0:break
+   tried.add(ip)
+   try:
+    conn=socket.create_connection((ip,port),timeout=rem)
+    with LOCK:CACHE[host]=([ip]+[x for x in fb_ips if x!=ip],time.monotonic()+60)
+    return conn,ip
+   except OSError as e:last_err=e
+ raise last_err or dns_err or OSError('upstream connection failed')
 
 def allowed(host):
  return any(host==suffix or host.endswith('.'+suffix) for suffix in ALLOWED_SUFFIXES)
@@ -104,7 +189,7 @@ class Handler(socketserver.StreamRequestHandler):
  def handle(self):
   upstream=None;host='unknown';connected=False
   try:
-   self.connection.settimeout(10)
+   self.connection.settimeout(15)
    initial=self.connection.recv(1,socket.MSG_PEEK)
    if initial==b'\x05':
     self.handle_socks5();return
@@ -126,8 +211,7 @@ class Handler(socketserver.StreamRequestHandler):
     if total>32768:raise ValueError('oversized headers')
     if line in (b'\r\n',b'\n'):break
     if not line:raise ConnectionError('incomplete request')
-   ip=resolve(host)
-   upstream=socket.create_connection((ip,port),timeout=6)
+   upstream,ip=dial_upstream(host,port)
    self.wfile.write(b'HTTP/1.1 200 Connection Established\r\n\r\n');self.wfile.flush();connected=True
    # rbufsize=0 ensures no ClientHello bytes are hidden in a buffered reader.
    forward_initial(self.connection,upstream,host)
@@ -159,8 +243,7 @@ class Handler(socketserver.StreamRequestHandler):
    except ValueError:permitted=allowed(host)
    if version!=5 or command!=1 or not permitted or port!=443:
     self.connection.sendall(b'\x05\x02\x00\x01'+b'\0'*6);return
-   ip=resolve(host)
-   upstream=socket.create_connection((ip,port),timeout=6)
+   upstream,ip=dial_upstream(host,port)
    self.connection.sendall(b'\x05\x00\x00\x01'+b'\0'*6)
    forward_initial(self.connection,upstream,host)
    logging.info('connected SOCKS5 host=%s ip=%s',host,ip)
