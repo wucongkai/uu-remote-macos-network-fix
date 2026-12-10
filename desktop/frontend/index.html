@@ -13,11 +13,22 @@
     <!-- 顶部应用标识 -->
     <header class="header">
       <div class="app-icon" aria-hidden="true">
-        <svg width="30" height="30" viewBox="0 0 24 24" fill="none">
-          <circle cx="12" cy="12" r="9.2" stroke="#ffffff" stroke-width="1.75"/>
-          <ellipse cx="12" cy="12" rx="4.6" ry="9.2" stroke="#ffffff" stroke-width="1.65"/>
-          <path d="M3.2 9.2H20.8M3.2 14.8H20.8" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round"/>
-          <path d="M12 2.8V21.2" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round"/>
+        <svg width="50" height="50" viewBox="6 6 108 108" fill="none">
+          <defs>
+            <linearGradient id="uuArcGrad" x1="38" y1="35" x2="82" y2="35" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#9bf2ff"/>
+              <stop offset="50%" stop-color="#ffffff"/>
+              <stop offset="100%" stop-color="#9bf2ff"/>
+            </linearGradient>
+            <filter id="uuGlyphShadow" x="-15%" y="-15%" width="130%" height="135%">
+              <feDropShadow dx="0" dy="3" stdDeviation="2.6" flood-color="#09216b" flood-opacity="0.28"/>
+            </filter>
+          </defs>
+          <g filter="url(#uuGlyphShadow)" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M38 42C47 28 73 28 82 42" stroke="url(#uuArcGrad)" stroke-width="6.5"/>
+            <path d="M27 52V69A12.5 12.5 0 0 0 52 69V52" stroke="#ffffff" stroke-width="8.5"/>
+            <path d="M68 52V69A12.5 12.5 0 0 0 93 69V52" stroke="#e4f5ff" stroke-width="8.5"/>
+          </g>
         </svg>
       </div>
       <div class="header-text">
