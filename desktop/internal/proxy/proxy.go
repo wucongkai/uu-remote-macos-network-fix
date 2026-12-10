@@ -116,6 +116,7 @@ type Server struct {
 	dnsServers        []string
 	splitDelay        time.Duration
 	attemptTimeout    time.Duration
+	badIPTTL          time.Duration
 	dialFunc          func(ctx context.Context, network, addr string) (net.Conn, error)
 	resolveFn         func(ctx context.Context, host string) ([]string, error)
 	fallbackResolveFn func(ctx context.Context, host string) ([]string, error)
@@ -128,6 +129,7 @@ type Server struct {
 
 	dnsMu    sync.Mutex
 	dnsCache map[string]dnsCacheEntry
+	badIPs   map[string]time.Time
 
 	activeConns atomic.Int64
 	totalConns  atomic.Int64
@@ -153,8 +155,10 @@ func NewServer(log Logger) *Server {
 		dnsServers:     append([]string(nil), DefaultDNSServers...),
 		splitDelay:     20 * time.Millisecond,
 		attemptTimeout: 3 * time.Second,
+		badIPTTL:       5 * time.Minute,
 		dialFunc:       dialer.DialContext,
 		dnsCache:       make(map[string]dnsCacheEntry),
+		badIPs:         make(map[string]time.Time),
 	}
 	s.resolveFn = s.resolveTCPDNS
 	s.fallbackResolveFn = s.resolveSystemDNS
@@ -608,6 +612,7 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 
 	ips, dnsErr := s.resolveFn(ctx, host)
 	tried := make(map[string]struct{}, len(ips))
+	var deferredBad []string
 	var lastDialErr error
 
 	if dnsErr == nil {
@@ -615,25 +620,31 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 		if len(ips) == 0 {
 			dnsErr = errors.New("DNS no public IPv4 address")
 		} else {
-			// Reserve time for fallback resolution & dialing when multiple primary IPs fail.
-			primaryCtx := ctx
-			var primaryCancel context.CancelFunc
-			if s.fallbackResolveFn != nil && s.attemptTimeout > 0 {
-				primaryCtx, primaryCancel = context.WithTimeout(ctx, s.attemptTimeout*2)
+			good, bad := s.partitionGoodBad(ips)
+			deferredBad = append(deferredBad, bad...)
+			if len(good) > 0 {
+				// Reserve time for fallback resolution & dialing when multiple primary IPs fail.
+				primaryCtx := ctx
+				var primaryCancel context.CancelFunc
+				if s.fallbackResolveFn != nil && s.attemptTimeout > 0 {
+					primaryCtx, primaryCancel = context.WithTimeout(ctx, s.attemptTimeout*2)
+				}
+				conn, ip, derr := s.tryDialIPs(primaryCtx, good, port, tried)
+				if primaryCancel != nil {
+					primaryCancel()
+				}
+				if derr == nil {
+					s.promoteCachedIP(host, ip)
+					return conn, ip, nil
+				}
+				if !errors.Is(derr, errNoUntriedIP) {
+					lastDialErr = derr
+				}
 			}
-			conn, ip, derr := s.tryDialIPs(primaryCtx, ips, port, tried)
-			if primaryCancel != nil {
-				primaryCancel()
-			}
-			if derr == nil {
-				s.promoteCachedIP(host, ip)
-				return conn, ip, nil
-			}
-			lastDialErr = derr
 		}
 	}
 
-	// Primary candidates failed to connect or primary DNS failed: evict stale cache
+	// Primary candidates failed, are cooling down, or primary DNS failed: evict stale cache
 	// and fall back to remaining resolvers / system DNS to discover reachable public IPv4s.
 	s.evictCachedHost(host)
 	if s.fallbackResolveFn != nil {
@@ -644,13 +655,17 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 		if fbErr == nil {
 			fbIPs = filterGlobalIPv4(fbIPs)
 			if len(fbIPs) > 0 {
-				conn, ip, derr := s.tryDialIPs(ctx, fbIPs, port, tried)
-				if derr == nil {
-					s.cacheHostIPs(host, reorderFirst(fbIPs, ip), 60)
-					return conn, ip, nil
-				}
-				if !errors.Is(derr, errNoUntriedIP) {
-					lastDialErr = derr
+				fbGood, fbBad := s.partitionGoodBad(fbIPs)
+				deferredBad = append(deferredBad, fbBad...)
+				if len(fbGood) > 0 {
+					conn, ip, derr := s.tryDialIPs(ctx, fbGood, port, tried)
+					if derr == nil {
+						s.cacheHostIPs(host, reorderFirst(fbGood, ip), 300)
+						return conn, ip, nil
+					}
+					if !errors.Is(derr, errNoUntriedIP) {
+						lastDialErr = derr
+					}
 				}
 			} else if dnsErr != nil {
 				dnsErr = fmt.Errorf("%v; fallback DNS no public IPv4 address", dnsErr)
@@ -660,6 +675,19 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.C
 			if dnsErr != nil {
 				dnsErr = fmt.Errorf("%v; fallback DNS: %v", dnsErr, fbErr)
 			}
+		}
+	}
+
+	// Last resort: if all non-cooling-down candidates failed or were empty, still retry
+	// cooling-down IPs so a recovered endpoint is never permanently locked out.
+	if len(deferredBad) > 0 {
+		conn, ip, derr := s.tryDialIPs(ctx, deferredBad, port, tried)
+		if derr == nil {
+			s.cacheHostIPs(host, []string{ip}, 300)
+			return conn, ip, nil
+		}
+		if !errors.Is(derr, errNoUntriedIP) {
+			lastDialErr = derr
 		}
 	}
 
@@ -686,7 +714,11 @@ func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried m
 		attempted = true
 		conn, err := s.dialAttempt(ctx, ip, port)
 		if err == nil {
+			s.clearBadIP(ip)
 			return conn, ip, nil
+		}
+		if ctx.Err() == nil {
+			s.markBadIP(ip)
 		}
 		lastErr = err
 	}
@@ -781,11 +813,47 @@ func (s *Server) evictCachedHost(host string) {
 	s.dnsMu.Unlock()
 }
 
+func (s *Server) markBadIP(ip string) {
+	if s.badIPTTL <= 0 {
+		return
+	}
+	s.dnsMu.Lock()
+	if s.badIPs == nil {
+		s.badIPs = make(map[string]time.Time)
+	}
+	s.badIPs[ip] = time.Now().Add(s.badIPTTL)
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) clearBadIP(ip string) {
+	s.dnsMu.Lock()
+	delete(s.badIPs, ip)
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) partitionGoodBad(ips []string) (good, bad []string) {
+	now := time.Now()
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	for _, ip := range ips {
+		if exp, ok := s.badIPs[ip]; ok {
+			if exp.After(now) {
+				bad = append(bad, ip)
+				continue
+			}
+			delete(s.badIPs, ip)
+		}
+		good = append(good, ip)
+	}
+	return good, bad
+}
+
 func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, error) {
 	var collected []string
 	var lastErr error
 
-	// Query secondary TCP DNS servers first (bypasses stale OS DNS cache and broken UDP DNS).
+	// Query secondary TCP DNS servers first; stop as soon as a server returns at least
+	// one non-cooling-down public IPv4 so unreachable resolvers (e.g. 119.29.29.29) are skipped.
 	if len(s.dnsServers) > 1 {
 		var qidBuf [2]byte
 		if _, err := rand.Read(qidBuf[:]); err == nil {
@@ -800,6 +868,10 @@ func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, e
 					cancel()
 					if err == nil {
 						collected = append(collected, ips...)
+						good, _ := s.partitionGoodBad(filterGlobalIPv4(collected))
+						if len(good) > 0 {
+							return good, nil
+						}
 					} else {
 						lastErr = err
 					}
@@ -808,7 +880,7 @@ func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, e
 		}
 	}
 
-	// Also consult OS system resolver as an additional source.
+	// Consult OS system resolver only if secondary TCP DNS servers yielded no fresh candidate.
 	if ctx.Err() == nil {
 		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		addrs, err := net.DefaultResolver.LookupNetIP(rCtx, "ip4", host)
