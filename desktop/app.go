@@ -282,7 +282,7 @@ func (a *App) TestConnectivity() proxy.ConnectivityResult {
 	}
 
 	a.log.Info("开始通过 127.0.0.1:%d 检测 UU 服务器连通性...", stats.Port)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	res := proxy.TestConnectivity(ctx, stats.Port)
 	if res.OK {

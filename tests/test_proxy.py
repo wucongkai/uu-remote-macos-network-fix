@@ -10,6 +10,9 @@ import uu_connection_proxy as proxy
 
 
 class ProxyTests(unittest.TestCase):
+    def tearDown(self):
+        proxy.CACHE.clear()
+
     def test_clienthello_record_split_preserves_handshake(self):
         context = ssl.create_default_context()
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
@@ -77,6 +80,94 @@ class ProxyTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join(timeout=2)
+
+    def test_dial_upstream_failover_multi_ip_and_promotes_cache(self):
+        proxy.CACHE.clear()
+        proxy.CACHE["api.nrd.nie.163.com"] = (["1.1.1.1", "8.8.8.8"], proxy.time.monotonic() + 120)
+        dialed = []
+        sentinel = object()
+
+        def fake_connect(addr, timeout=3):
+            dialed.append(addr)
+            if addr == ("1.1.1.1", 443):
+                raise TimeoutError("timed out")
+            return sentinel
+
+        with patch.object(proxy.socket, "create_connection", side_effect=fake_connect), \
+             patch.object(proxy, "resolve_system") as fallback:
+            conn, ip = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn, sentinel)
+            self.assertEqual(ip, "8.8.8.8")
+            self.assertEqual(dialed, [("1.1.1.1", 443), ("8.8.8.8", 443)])
+            fallback.assert_not_called()
+
+            # Second call should dial promoted IP directly.
+            dialed.clear()
+            conn2, ip2 = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn2, sentinel)
+            self.assertEqual(ip2, "8.8.8.8")
+            self.assertEqual(dialed, [("8.8.8.8", 443)])
+
+    def test_dial_upstream_falls_back_to_system_dns_on_unreachable_ip(self):
+        proxy.CACHE.clear()
+        dialed = []
+        sentinel = object()
+
+        def fake_connect(addr, timeout=3):
+            dialed.append(addr)
+            if addr == ("123.58.184.232", 443):
+                raise TimeoutError("timed out")
+            return sentinel
+
+        with patch.object(proxy, "resolve", side_effect=lambda h: list(proxy.CACHE[h][0]) if h in proxy.CACHE else ["123.58.184.232"]), \
+             patch.object(proxy, "resolve_system", return_value=["127.0.0.1", "124.160.141.98"]) as fallback, \
+             patch.object(proxy.socket, "create_connection", side_effect=fake_connect):
+            conn, ip = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn, sentinel)
+            self.assertEqual(ip, "124.160.141.98")
+            self.assertEqual(dialed, [("123.58.184.232", 443), ("124.160.141.98", 443)])
+            self.assertEqual(fallback.call_count, 1)
+
+            # Subsequent call hits cached fallback IP directly.
+            dialed.clear()
+            conn2, ip2 = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn2, sentinel)
+            self.assertEqual(ip2, "124.160.141.98")
+            self.assertEqual(dialed, [("124.160.141.98", 443)])
+
+    def test_dial_upstream_falls_back_when_tcp_dns_fails_and_filters_private_ips(self):
+        proxy.CACHE.clear()
+        with patch.object(proxy, "resolve", side_effect=OSError("TCP DNS resolution failed")), \
+             patch.object(proxy, "resolve_system", return_value=["127.0.0.1", "10.0.0.1", "100.64.0.1"]), \
+             patch.object(proxy.socket, "create_connection") as upstream:
+            with self.assertRaises(OSError):
+                proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            upstream.assert_not_called()
+
+        sentinel = object()
+        with patch.object(proxy, "resolve", side_effect=OSError("TCP DNS resolution failed")), \
+             patch.object(proxy, "resolve_system", return_value=["10.0.0.1", "112.13.123.98"]), \
+             patch.object(proxy.socket, "create_connection", return_value=sentinel) as upstream:
+            conn, ip = proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertIs(conn, sentinel)
+            self.assertEqual(ip, "112.13.123.98")
+            self.assertEqual(upstream.call_count, 1)
+            self.assertEqual(upstream.call_args[0][0], ("112.13.123.98", 443))
+
+    def test_dial_upstream_skips_duplicate_fallback_ip(self):
+        proxy.CACHE.clear()
+        dialed = []
+
+        def fake_connect(addr, timeout=3):
+            dialed.append(addr)
+            raise TimeoutError("timed out")
+
+        with patch.object(proxy, "resolve", return_value=["123.58.184.232"]), \
+             patch.object(proxy, "resolve_system", return_value=["123.58.184.232"]), \
+             patch.object(proxy.socket, "create_connection", side_effect=fake_connect):
+            with self.assertRaises(TimeoutError):
+                proxy.dial_upstream("api.nrd.nie.163.com", 443)
+            self.assertEqual(dialed, [("123.58.184.232", 443)])
 
 
 if __name__ == "__main__":

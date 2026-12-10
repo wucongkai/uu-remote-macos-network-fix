@@ -43,8 +43,12 @@ var (
 	}
 
 	// DefaultDNSServers are queried over TCP port 53 to bypass broken UDP DNS paths.
+	// Includes public resolvers and HDU campus DNS servers so failover can discover
+	// reachable regional nodes when a single resolver returns an unreachable IP.
 	DefaultDNSServers = []string{
 		"223.5.5.5:53",
+		"210.32.32.1:53",
+		"210.32.32.10:53",
 		"119.29.29.29:53",
 	}
 
@@ -96,18 +100,25 @@ func AllowedHost(host string) bool {
 }
 
 type dnsCacheEntry struct {
-	ip        string
+	ips       []string
 	expiresAt time.Time
 }
+
+var (
+	errDNSFailed   = errors.New("DNS resolution failed")
+	errNoUntriedIP = errors.New("no untried upstream IP")
+)
 
 // Server is a loopback-only SOCKS5 & HTTP CONNECT proxy that uses TCP DNS and
 // splits the initial TLS ClientHello record into 1 + (N-1) bytes.
 type Server struct {
-	log        Logger
-	dnsServers []string
-	splitDelay time.Duration
-	dialFunc   func(ctx context.Context, network, addr string) (net.Conn, error)
-	resolveFn  func(ctx context.Context, host string) (string, error)
+	log               Logger
+	dnsServers        []string
+	splitDelay        time.Duration
+	attemptTimeout    time.Duration
+	dialFunc          func(ctx context.Context, network, addr string) (net.Conn, error)
+	resolveFn         func(ctx context.Context, host string) ([]string, error)
+	fallbackResolveFn func(ctx context.Context, host string) ([]string, error)
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -138,13 +149,15 @@ func NewServer(log Logger) *Server {
 	}
 	dialer := &net.Dialer{Timeout: 6 * time.Second}
 	s := &Server{
-		log:        log,
-		dnsServers: append([]string(nil), DefaultDNSServers...),
-		splitDelay: 20 * time.Millisecond,
-		dialFunc:   dialer.DialContext,
-		dnsCache:   make(map[string]dnsCacheEntry),
+		log:            log,
+		dnsServers:     append([]string(nil), DefaultDNSServers...),
+		splitDelay:     20 * time.Millisecond,
+		attemptTimeout: 3 * time.Second,
+		dialFunc:       dialer.DialContext,
+		dnsCache:       make(map[string]dnsCacheEntry),
 	}
 	s.resolveFn = s.resolveTCPDNS
+	s.fallbackResolveFn = s.resolveSystemDNS
 	return s
 }
 
@@ -255,7 +268,7 @@ func (s *Server) handleConn(client net.Conn) {
 		s.notifyStats()
 	}()
 
-	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 	reader := bufio.NewReader(client)
 	peeked, err := reader.Peek(1)
 	if err != nil {
@@ -315,18 +328,15 @@ func (s *Server) handleHTTPConnect(client net.Conn, reader *bufio.Reader) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	ip, err := s.resolveFn(ctx, host)
-	if err != nil {
-		cancel()
-		s.log.Warn("HTTP DNS 解析失败 host=%s err=%v", host, err)
-		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-		return
-	}
-	upstream, err := s.dialFunc(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	upstream, ip, err := s.dialUpstream(ctx, host, port)
 	cancel()
 	if err != nil {
-		s.log.Warn("HTTP 上游连接失败 host=%s ip=%s err=%v", host, ip, err)
+		if errors.Is(err, errDNSFailed) {
+			s.log.Warn("HTTP DNS 解析失败 host=%s err=%v", host, err)
+		} else {
+			s.log.Warn("HTTP 上游连接失败 host=%s err=%v", host, err)
+		}
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 		return
 	}
@@ -424,19 +434,17 @@ func (s *Server) handleSOCKS5(client net.Conn, reader *bufio.Reader) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	ip, err := s.resolveFn(ctx, host)
-	if err != nil {
-		cancel()
-		s.log.Warn("SOCKS5 DNS 解析失败 host=%s err=%v", host, err)
-		_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	upstream, err := s.dialFunc(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	upstream, ip, err := s.dialUpstream(ctx, host, port)
 	cancel()
 	if err != nil {
-		s.log.Warn("SOCKS5 上游连接失败 host=%s ip=%s err=%v", host, ip, err)
-		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		if errors.Is(err, errDNSFailed) {
+			s.log.Warn("SOCKS5 DNS 解析失败 host=%s err=%v", host, err)
+			_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		} else {
+			s.log.Warn("SOCKS5 上游连接失败 host=%s err=%v", host, err)
+			_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		}
 		return
 	}
 	defer upstream.Close()
@@ -584,62 +592,285 @@ func readLineLimited(r *bufio.Reader, maxLen int) (string, error) {
 	}
 }
 
-func (s *Server) resolveTCPDNS(ctx context.Context, host string) (string, error) {
+func (s *Server) dialUpstream(ctx context.Context, host string, port int) (net.Conn, string, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Is4() {
-			return addr.String(), nil
+		addr = addr.Unmap()
+		if !addr.Is4() || !IsGlobalIP(addr) {
+			return nil, "", fmt.Errorf("%w: non-global or IPv6 upstream is not supported", errDNSFailed)
 		}
-		return "", errors.New("IPv6 upstream is not supported")
+		ip := addr.String()
+		conn, derr := s.dialAttempt(ctx, ip, port)
+		if derr != nil {
+			return nil, "", derr
+		}
+		return conn, ip, nil
 	}
 
+	ips, dnsErr := s.resolveFn(ctx, host)
+	tried := make(map[string]struct{}, len(ips))
+	var lastDialErr error
+
+	if dnsErr == nil {
+		ips = filterGlobalIPv4(ips)
+		if len(ips) == 0 {
+			dnsErr = errors.New("DNS no public IPv4 address")
+		} else {
+			// Reserve time for fallback resolution & dialing when multiple primary IPs fail.
+			primaryCtx := ctx
+			var primaryCancel context.CancelFunc
+			if s.fallbackResolveFn != nil && s.attemptTimeout > 0 {
+				primaryCtx, primaryCancel = context.WithTimeout(ctx, s.attemptTimeout*2)
+			}
+			conn, ip, derr := s.tryDialIPs(primaryCtx, ips, port, tried)
+			if primaryCancel != nil {
+				primaryCancel()
+			}
+			if derr == nil {
+				s.promoteCachedIP(host, ip)
+				return conn, ip, nil
+			}
+			lastDialErr = derr
+		}
+	}
+
+	// Primary candidates failed to connect or primary DNS failed: evict stale cache
+	// and fall back to remaining resolvers / system DNS to discover reachable public IPv4s.
+	s.evictCachedHost(host)
+	if s.fallbackResolveFn != nil {
+		if ctx.Err() == nil {
+			s.log.Info("主解析节点不可达或解析失败，尝试备用 DNS 回退 host=%s", host)
+		}
+		fbIPs, fbErr := s.fallbackResolveFn(ctx, host)
+		if fbErr == nil {
+			fbIPs = filterGlobalIPv4(fbIPs)
+			if len(fbIPs) > 0 {
+				conn, ip, derr := s.tryDialIPs(ctx, fbIPs, port, tried)
+				if derr == nil {
+					s.cacheHostIPs(host, reorderFirst(fbIPs, ip), 60)
+					return conn, ip, nil
+				}
+				if !errors.Is(derr, errNoUntriedIP) {
+					lastDialErr = derr
+				}
+			} else if dnsErr != nil {
+				dnsErr = fmt.Errorf("%v; fallback DNS no public IPv4 address", dnsErr)
+			}
+		} else {
+			s.log.Warn("备用 DNS 回退失败 host=%s err=%v", host, fbErr)
+			if dnsErr != nil {
+				dnsErr = fmt.Errorf("%v; fallback DNS: %v", dnsErr, fbErr)
+			}
+		}
+	}
+
+	if lastDialErr != nil {
+		return nil, "", lastDialErr
+	}
+	return nil, "", fmt.Errorf("%w: %v", errDNSFailed, dnsErr)
+}
+
+func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried map[string]struct{}) (net.Conn, string, error) {
+	var lastErr error
+	attempted := false
+	for _, ip := range ips {
+		if _, seen := tried[ip]; seen {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return nil, "", lastErr
+			}
+			return nil, "", err
+		}
+		tried[ip] = struct{}{}
+		attempted = true
+		conn, err := s.dialAttempt(ctx, ip, port)
+		if err == nil {
+			return conn, ip, nil
+		}
+		lastErr = err
+	}
+	if !attempted {
+		return nil, "", errNoUntriedIP
+	}
+	return nil, "", lastErr
+}
+
+func (s *Server) dialAttempt(ctx context.Context, ip string, port int) (net.Conn, error) {
+	dCtx := ctx
+	var cancel context.CancelFunc
+	if s.attemptTimeout > 0 {
+		dCtx, cancel = context.WithTimeout(ctx, s.attemptTimeout)
+		defer cancel()
+	}
+	return s.dialFunc(dCtx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+}
+
+func filterGlobalIPv4(ips []string) []string {
+	out := make([]string, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, raw := range ips {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.Is4() || !IsGlobalIP(addr) {
+			continue
+		}
+		ip := addr.String()
+		if _, ok := seen[ip]; !ok {
+			seen[ip] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func reorderFirst(ips []string, first string) []string {
+	out := make([]string, 0, len(ips))
+	out = append(out, first)
+	for _, ip := range ips {
+		if ip != first {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func (s *Server) cacheHostIPs(host string, ips []string, ttl uint32) {
+	if ttl < 10 {
+		ttl = 10
+	}
+	if ttl > 300 {
+		ttl = 300
+	}
+	copied := append([]string(nil), ips...)
+	s.dnsMu.Lock()
+	s.dnsCache[host] = dnsCacheEntry{
+		ips:       copied,
+		expiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
+	}
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) promoteCachedIP(host, ip string) {
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	cached, ok := s.dnsCache[host]
+	if !ok || len(cached.ips) <= 1 || cached.ips[0] == ip {
+		return
+	}
+	found := false
+	for _, existing := range cached.ips {
+		if existing == ip {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	cached.ips = reorderFirst(cached.ips, ip)
+	s.dnsCache[host] = cached
+}
+
+func (s *Server) evictCachedHost(host string) {
+	s.dnsMu.Lock()
+	delete(s.dnsCache, host)
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, error) {
+	var collected []string
+	var lastErr error
+
+	// Query secondary TCP DNS servers first (bypasses stale OS DNS cache and broken UDP DNS).
+	if len(s.dnsServers) > 1 {
+		var qidBuf [2]byte
+		if _, err := rand.Read(qidBuf[:]); err == nil {
+			qid := binary.BigEndian.Uint16(qidBuf[:])
+			if packet, err := buildDNSQuery(qid, host); err == nil {
+				for _, serverAddr := range s.dnsServers[1:] {
+					if ctx.Err() != nil {
+						break
+					}
+					qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+					ips, _, err := s.querySingleTCPDNS(qCtx, serverAddr, qid, packet)
+					cancel()
+					if err == nil {
+						collected = append(collected, ips...)
+					} else {
+						lastErr = err
+					}
+				}
+			}
+		}
+	}
+
+	// Also consult OS system resolver as an additional source.
+	if ctx.Err() == nil {
+		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		addrs, err := net.DefaultResolver.LookupNetIP(rCtx, "ip4", host)
+		cancel()
+		if err == nil {
+			for _, addr := range addrs {
+				collected = append(collected, addr.String())
+			}
+		} else {
+			lastErr = err
+		}
+	}
+
+	out := filterGlobalIPv4(collected)
+	if len(out) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("fallback DNS no public IPv4 address")
+	}
+	return out, nil
+}
+
+func (s *Server) resolveTCPDNS(ctx context.Context, host string) ([]string, error) {
 	now := time.Now()
 	s.dnsMu.Lock()
-	if cached, ok := s.dnsCache[host]; ok && cached.expiresAt.After(now) {
+	if cached, ok := s.dnsCache[host]; ok && cached.expiresAt.After(now) && len(cached.ips) > 0 {
+		copied := append([]string(nil), cached.ips...)
 		s.dnsMu.Unlock()
-		return cached.ip, nil
+		return copied, nil
 	}
 	s.dnsMu.Unlock()
 
 	var qidBuf [2]byte
 	if _, err := rand.Read(qidBuf[:]); err != nil {
-		return "", err
+		return nil, err
 	}
 	qid := binary.BigEndian.Uint16(qidBuf[:])
 	packet, err := buildDNSQuery(qid, host)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	var lastErr error
 	for _, serverAddr := range s.dnsServers {
-		ip, ttl, err := s.querySingleTCPDNS(ctx, serverAddr, qid, packet)
+		ips, ttl, err := s.querySingleTCPDNS(ctx, serverAddr, qid, packet)
 		if err == nil {
-			if ttl < 10 {
-				ttl = 10
-			}
-			if ttl > 300 {
-				ttl = 300
-			}
-			s.dnsMu.Lock()
-			s.dnsCache[host] = dnsCacheEntry{
-				ip:        ip,
-				expiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
-			}
-			s.dnsMu.Unlock()
-			return ip, nil
+			s.cacheHostIPs(host, ips, ttl)
+			return ips, nil
 		}
 		lastErr = err
 	}
-	return "", fmt.Errorf("TCP DNS resolution failed: %w", lastErr)
+	return nil, fmt.Errorf("TCP DNS resolution failed: %w", lastErr)
 }
 
-func (s *Server) querySingleTCPDNS(ctx context.Context, serverAddr string, qid uint16, packet []byte) (string, uint32, error) {
+func (s *Server) querySingleTCPDNS(ctx context.Context, serverAddr string, qid uint16, packet []byte) ([]string, uint32, error) {
 	dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	conn, err := s.dialFunc(dCtx, "tcp", serverAddr)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
@@ -648,20 +879,20 @@ func (s *Server) querySingleTCPDNS(ctx context.Context, serverAddr string, qid u
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(packet)))
 	copy(frame[2:], packet)
 	if _, err := conn.Write(frame); err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 	if respLen < 12 || respLen > 65535 {
-		return "", 0, errors.New("invalid DNS response length")
+		return nil, 0, errors.New("invalid DNS response length")
 	}
 	reply := make([]byte, respLen)
 	if _, err := io.ReadFull(conn, reply); err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	return parseDNSResponse(reply, qid)
 }
@@ -709,16 +940,16 @@ func skipDNSName(data []byte, pos int) (int, error) {
 	}
 }
 
-func parseDNSResponse(reply []byte, expectedQID uint16) (string, uint32, error) {
+func parseDNSResponse(reply []byte, expectedQID uint16) ([]string, uint32, error) {
 	if len(reply) < 12 {
-		return "", 0, errors.New("short DNS reply")
+		return nil, 0, errors.New("short DNS reply")
 	}
 	ident := binary.BigEndian.Uint16(reply[0:2])
 	flags := binary.BigEndian.Uint16(reply[2:4])
 	qd := int(binary.BigEndian.Uint16(reply[4:6]))
 	an := int(binary.BigEndian.Uint16(reply[6:8]))
 	if ident != expectedQID || (flags&0x000f) != 0 {
-		return "", 0, errors.New("DNS response error")
+		return nil, 0, errors.New("DNS response error")
 	}
 
 	pos := 12
@@ -726,23 +957,24 @@ func parseDNSResponse(reply []byte, expectedQID uint16) (string, uint32, error) 
 	for i := 0; i < qd; i++ {
 		pos, err = skipDNSName(reply, pos)
 		if err != nil {
-			return "", 0, err
+			return nil, 0, err
 		}
 		pos += 4
 		if pos > len(reply) {
-			return "", 0, errors.New("truncated DNS question")
+			return nil, 0, errors.New("truncated DNS question")
 		}
 	}
 
 	var ips []string
+	seen := make(map[string]struct{})
 	var minTTL uint32 = 300
 	for i := 0; i < an; i++ {
 		pos, err = skipDNSName(reply, pos)
 		if err != nil {
-			return "", 0, err
+			return nil, 0, err
 		}
 		if pos+10 > len(reply) {
-			return "", 0, errors.New("truncated DNS answer header")
+			return nil, 0, errors.New("truncated DNS answer header")
 		}
 		rtype := binary.BigEndian.Uint16(reply[pos : pos+2])
 		rclass := binary.BigEndian.Uint16(reply[pos+2 : pos+4])
@@ -750,14 +982,18 @@ func parseDNSResponse(reply []byte, expectedQID uint16) (string, uint32, error) 
 		rdlen := int(binary.BigEndian.Uint16(reply[pos+8 : pos+10]))
 		pos += 10
 		if pos+rdlen > len(reply) {
-			return "", 0, errors.New("truncated DNS rdata")
+			return nil, 0, errors.New("truncated DNS rdata")
 		}
 		rdata := reply[pos : pos+rdlen]
 		pos += rdlen
 		if rtype == 1 && rclass == 1 && rdlen == 4 {
 			addr := netip.AddrFrom4([4]byte{rdata[0], rdata[1], rdata[2], rdata[3]})
 			if IsGlobalIP(addr) {
-				ips = append(ips, addr.String())
+				ip := addr.String()
+				if _, ok := seen[ip]; !ok {
+					seen[ip] = struct{}{}
+					ips = append(ips, ip)
+				}
 				if rttl < minTTL {
 					minTTL = rttl
 				}
@@ -765,9 +1001,9 @@ func parseDNSResponse(reply []byte, expectedQID uint16) (string, uint32, error) 
 		}
 	}
 	if len(ips) == 0 {
-		return "", 0, errors.New("DNS no public IPv4 address")
+		return nil, 0, errors.New("DNS no public IPv4 address")
 	}
-	return ips[0], minTTL, nil
+	return ips, minTTL, nil
 }
 
 // ConnectivityResult summarizes an end-to-end probe through the local SOCKS5 proxy.
@@ -794,7 +1030,7 @@ func TestConnectivity(ctx context.Context, port int) ConnectivityResult {
 		return res
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
 	// SOCKS5 greeting (no auth)
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
