@@ -13,6 +13,7 @@ class ProxyTests(unittest.TestCase):
     def tearDown(self):
         proxy.CACHE.clear()
         proxy.BAD_IPS.clear()
+        proxy.FAILED_IP_HOST.clear()
 
     def test_clienthello_record_split_preserves_handshake(self):
         context = ssl.create_default_context()
@@ -196,6 +197,13 @@ class ProxyTests(unittest.TestCase):
             conn2, ip2 = proxy.dial_upstream("api.nrd.nie.163.com", 443)
             self.assertIs(conn2, sentinel)
             self.assertEqual(ip2, "60.188.233.97")
+            self.assertEqual(dialed, [("60.188.233.97", 443)])
+
+            # Literal dead IPv4:443 learned from api.nrd.nie.163.com redirects via healthy domain IP.
+            dialed.clear()
+            conn3, ip3 = proxy.dial_upstream("123.58.184.232", 443, enable_p2p=True)
+            self.assertIs(conn3, sentinel)
+            self.assertEqual(ip3, "60.188.233.97")
             self.assertEqual(dialed, [("60.188.233.97", 443)])
 
     def test_socks5_udp_and_p2p_rejected_by_default(self):

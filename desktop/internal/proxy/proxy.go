@@ -120,6 +120,11 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+type failedIPMapping struct {
+	host      string
+	expiresAt time.Time
+}
+
 var (
 	errDNSFailed   = errors.New("DNS resolution failed")
 	errNoUntriedIP = errors.New("no untried upstream IP")
@@ -147,9 +152,10 @@ type Server struct {
 	wg        sync.WaitGroup
 	udpWg     sync.WaitGroup
 
-	dnsMu    sync.Mutex
-	dnsCache map[string]dnsCacheEntry
-	badIPs   map[string]time.Time
+	dnsMu        sync.Mutex
+	dnsCache     map[string]dnsCacheEntry
+	badIPs       map[string]time.Time
+	failedIPHost map[string]failedIPMapping
 
 	enableP2P   atomic.Bool
 	activeConns atomic.Int64
@@ -181,6 +187,7 @@ func NewServer(log Logger) *Server {
 		dialFunc:       dialer.DialContext,
 		dnsCache:       make(map[string]dnsCacheEntry),
 		badIPs:         make(map[string]time.Time),
+		failedIPHost:   make(map[string]failedIPMapping),
 	}
 	s.resolveFn = s.resolveTCPDNS
 	s.fallbackResolveFn = s.resolveSystemDNS
@@ -971,6 +978,15 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int, enable
 			return nil, "", fmt.Errorf("%w: non-global or IPv6 upstream is not supported", errDNSFailed)
 		}
 		ip := addr.String()
+		// If the client dialed a literal IPv4:443 that was already observed as an unreachable
+		// node of an allowed UU domain (e.g. client-side HTTPDNS/local DNS), fail over via
+		// that domain's healthy resolved IPs while keeping end-to-end TLS verification intact.
+		if port == 443 {
+			if mappedHost, ok := s.lookupFailedIPHost(ip); ok {
+				s.log.Info("字面 IP 命中已失效节点，按域名回退连接 ip=%s host=%s", ip, mappedHost)
+				return s.dialUpstream(ctx, mappedHost, port, false)
+			}
+		}
 		conn, derr := s.dialAttempt(ctx, ip, port)
 		if derr != nil {
 			return nil, "", derr
@@ -997,7 +1013,7 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int, enable
 				if s.fallbackResolveFn != nil && s.attemptTimeout > 0 {
 					primaryCtx, primaryCancel = context.WithTimeout(ctx, s.attemptTimeout*2)
 				}
-				conn, ip, derr := s.tryDialIPs(primaryCtx, good, port, tried)
+				conn, ip, derr := s.tryDialIPs(primaryCtx, good, port, tried, host)
 				if primaryCancel != nil {
 					primaryCancel()
 				}
@@ -1026,7 +1042,7 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int, enable
 				fbGood, fbBad := s.partitionGoodBad(fbIPs)
 				deferredBad = append(deferredBad, fbBad...)
 				if len(fbGood) > 0 {
-					conn, ip, derr := s.tryDialIPs(ctx, fbGood, port, tried)
+					conn, ip, derr := s.tryDialIPs(ctx, fbGood, port, tried, host)
 					if derr == nil {
 						s.cacheHostIPs(host, reorderFirst(fbGood, ip), 300)
 						return conn, ip, nil
@@ -1049,7 +1065,7 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int, enable
 	// Last resort: if all non-cooling-down candidates failed or were empty, still retry
 	// cooling-down IPs so a recovered endpoint is never permanently locked out.
 	if len(deferredBad) > 0 {
-		conn, ip, derr := s.tryDialIPs(ctx, deferredBad, port, tried)
+		conn, ip, derr := s.tryDialIPs(ctx, deferredBad, port, tried, host)
 		if derr == nil {
 			s.cacheHostIPs(host, []string{ip}, 300)
 			return conn, ip, nil
@@ -1065,7 +1081,7 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int, enable
 	return nil, "", fmt.Errorf("%w: %v", errDNSFailed, dnsErr)
 }
 
-func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried map[string]struct{}) (net.Conn, string, error) {
+func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried map[string]struct{}, host string) (net.Conn, string, error) {
 	var lastErr error
 	attempted := false
 	for _, ip := range ips {
@@ -1086,7 +1102,7 @@ func (s *Server) tryDialIPs(ctx context.Context, ips []string, port int, tried m
 			return conn, ip, nil
 		}
 		if !errors.Is(ctx.Err(), context.Canceled) {
-			s.markBadIP(ip)
+			s.markBadIP(ip, host)
 		}
 		lastErr = err
 	}
@@ -1181,22 +1197,45 @@ func (s *Server) evictCachedHost(host string) {
 	s.dnsMu.Unlock()
 }
 
-func (s *Server) markBadIP(ip string) {
+func (s *Server) markBadIP(ip, host string) {
 	if s.badIPTTL <= 0 {
 		return
 	}
+	exp := time.Now().Add(s.badIPTTL)
 	s.dnsMu.Lock()
 	if s.badIPs == nil {
 		s.badIPs = make(map[string]time.Time)
 	}
-	s.badIPs[ip] = time.Now().Add(s.badIPTTL)
+	s.badIPs[ip] = exp
+	if host != "" && AllowedHost(host) {
+		if s.failedIPHost == nil {
+			s.failedIPHost = make(map[string]failedIPMapping)
+		}
+		s.failedIPHost[ip] = failedIPMapping{host: host, expiresAt: exp}
+	}
 	s.dnsMu.Unlock()
 }
 
 func (s *Server) clearBadIP(ip string) {
 	s.dnsMu.Lock()
 	delete(s.badIPs, ip)
+	delete(s.failedIPHost, ip)
 	s.dnsMu.Unlock()
+}
+
+func (s *Server) lookupFailedIPHost(ip string) (string, bool) {
+	now := time.Now()
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	m, ok := s.failedIPHost[ip]
+	if !ok {
+		return "", false
+	}
+	if !m.expiresAt.After(now) {
+		delete(s.failedIPHost, ip)
+		return "", false
+	}
+	return m.host, true
 }
 
 func (s *Server) partitionGoodBad(ips []string) (good, bad []string) {

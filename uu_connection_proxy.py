@@ -7,6 +7,7 @@ ALLOWED_SUFFIXES=('163.com','netease.com','gameviewer.com','126.net','127.net')
 DNS_SERVERS=('223.5.5.5','210.32.32.1','210.32.32.10','119.29.29.29')
 CACHE={}
 BAD_IPS={}
+FAILED_IP_HOST={}
 BAD_IP_TTL=300
 LOCK=threading.Lock()
 
@@ -75,11 +76,26 @@ def query_tcp_dns_server(server,host,timeout=3):
  if not ips:raise OSError('DNS no public IPv4 address')
  return ips,ttl
 
-def mark_bad_ip(ip):
- with LOCK:BAD_IPS[ip]=time.monotonic()+BAD_IP_TTL
+def mark_bad_ip(ip,host=''):
+ exp=time.monotonic()+BAD_IP_TTL
+ with LOCK:
+  BAD_IPS[ip]=exp
+  if host and allowed(host):FAILED_IP_HOST[ip]=(host,exp)
 
 def clear_bad_ip(ip):
- with LOCK:BAD_IPS.pop(ip,None)
+ with LOCK:
+  BAD_IPS.pop(ip,None)
+  FAILED_IP_HOST.pop(ip,None)
+
+def lookup_failed_ip_host(ip):
+ now=time.monotonic()
+ with LOCK:
+  saved=FAILED_IP_HOST.get(ip)
+  if not saved:return None
+  if saved[1]<=now:
+   FAILED_IP_HOST.pop(ip,None)
+   return None
+  return saved[0]
 
 def partition_good_bad(ips):
  now=time.monotonic();good=[];bad=[]
@@ -138,6 +154,11 @@ def dial_upstream(host,port,enable_p2p=False):
   ok=is_p2p_allowed_ip(addr) if enable_p2p else (addr.version==4 and addr.is_global)
   if not ok:raise OSError('IPv6 or disallowed upstream IP')
   ip=str(addr)
+  if port==443:
+   mapped_host=lookup_failed_ip_host(ip)
+   if mapped_host:
+    logging.info('literal IP hit failed node, redirecting via host=%s ip=%s',mapped_host,ip)
+    return dial_upstream(mapped_host,port,enable_p2p=False)
   return socket.create_connection((ip,port),timeout=3),ip
  deadline=time.monotonic()+12.0
  primary_deadline=time.monotonic()+6.0
@@ -159,7 +180,7 @@ def dial_upstream(host,port,enable_p2p=False):
     if saved and ip in saved[0] and saved[0][0]!=ip:
      CACHE[host]=([ip]+[x for x in saved[0] if x!=ip],saved[1])
    return conn,ip
-  except OSError as e:mark_bad_ip(ip);last_err=e
+  except OSError as e:mark_bad_ip(ip,host);last_err=e
  with LOCK:CACHE.pop(host,None)
  rem=deadline-time.monotonic()
  if rem>0:
@@ -182,7 +203,7 @@ def dial_upstream(host,port,enable_p2p=False):
     clear_bad_ip(ip)
     with LOCK:CACHE[host]=([ip]+[x for x in fb_good if x!=ip],time.monotonic()+300)
     return conn,ip
-   except OSError as e:mark_bad_ip(ip);last_err=e
+   except OSError as e:mark_bad_ip(ip,host);last_err=e
  for ip in deferred_bad:
   if ip in tried:continue
   rem=min(3.0,deadline-time.monotonic())
@@ -193,7 +214,7 @@ def dial_upstream(host,port,enable_p2p=False):
    clear_bad_ip(ip)
    with LOCK:CACHE[host]=([ip],time.monotonic()+300)
    return conn,ip
-  except OSError as e:mark_bad_ip(ip);last_err=e
+  except OSError as e:mark_bad_ip(ip,host);last_err=e
  raise last_err or dns_err or OSError('upstream connection failed')
 
 def allowed(host):

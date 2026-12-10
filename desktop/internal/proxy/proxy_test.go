@@ -599,6 +599,17 @@ func TestDialUpstreamSkipsCoolingDownDeadIPAndRetriesOnRecovery(t *testing.T) {
 		t.Fatalf("expected cooling-down dead IP to be skipped, got dialed=%v", dialed)
 	}
 
+	// Literal dead IPv4:443 learned from api.nrd.nie.163.com must fail over via healthy domain IP.
+	dialed = nil
+	connLit, ipLit, err := srv.dialUpstream(context.Background(), "123.58.184.232", 443, true)
+	if err != nil || ipLit != "60.188.233.97" {
+		t.Fatalf("literal dead IP failover failed: ip=%s err=%v", ipLit, err)
+	}
+	_ = connLit.Close()
+	if len(dialed) != 1 || dialed[0] != "60.188.233.97:443" {
+		t.Fatalf("expected literal dead IP to redirect to healthy IP, got dialed=%v", dialed)
+	}
+
 	// Last-resort recovery: if fallback has no other IP and primary recovered, deferred bad IP is still retried.
 	srv.evictCachedHost("api.nrd.nie.163.com")
 	fallbackIPs = nil

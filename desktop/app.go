@@ -269,8 +269,10 @@ func (a *App) SetEnableP2P(enabled bool) error {
 		return err
 	}
 	a.cfg = next
-	a.server.SetEnableP2P(enabled)
 	a.mu.Unlock()
+
+	// Call SetEnableP2P outside a.mu because its stats hook synchronously invokes emitState -> GetState (which locks a.mu).
+	a.server.SetEnableP2P(enabled)
 	if enabled {
 		a.log.Info("已开启 SOCKS5 UDP / P2P 转发模式（允许 UDP 与局域网/公网 P2P 端口）")
 	} else {
