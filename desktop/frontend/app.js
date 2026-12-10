@@ -1,7 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const DEFAULT_FEEDBACK = '检测只连接 UU 官方服务，不读取账号、验证码或远程桌面。';
+  const REPO_URL = 'https://github.com/wucongkai/uu-remote-macos-network-fix';
 
   const el = {
     statusDot: $('statusDot'),
@@ -58,6 +58,28 @@
     el.feedbackLine.textContent = text;
     el.feedbackLine.className = 'feedback-line' + (kind ? ' ' + kind : '');
   }
+
+  const defaultFeedbackNodes = Array.from(el.feedbackLine.childNodes, (n) => n.cloneNode(true));
+
+  function renderDefaultFeedback() {
+    el.feedbackLine.className = 'feedback-line';
+    el.feedbackLine.replaceChildren(...defaultFeedbackNodes.map((n) => n.cloneNode(true)));
+  }
+
+  async function openGitHubURL(url, errPrefix) {
+    const app = backend();
+    if (!app) return;
+    try {
+      await app.OpenUpdateURL(url);
+    } catch (err) {
+      showToast((errPrefix || '打开链接失败：') + err);
+    }
+  }
+
+  el.feedbackLine.addEventListener('click', (e) => {
+    if (!e.target.closest('button.feedback-link')) return;
+    openGitHubURL(REPO_URL, '打开链接失败：');
+  });
 
   function backend() {
     return window.go && window.go.main && window.go.main.App;
@@ -178,7 +200,7 @@
     try {
       const port = parseInt(el.portInput.value, 10) || currentState.port || 17891;
       await app.StartProxy(port);
-      setFeedback(DEFAULT_FEEDBACK, '');
+      renderDefaultFeedback();
       renderState(await app.GetState());
     } catch (err) {
       setFeedback('启动失败：' + err, 'fail');
@@ -192,7 +214,7 @@
     el.stopBtn.disabled = true;
     try {
       await app.StopProxy();
-      setFeedback(DEFAULT_FEEDBACK, '');
+      renderDefaultFeedback();
       renderState(await app.GetState());
     } catch (err) {
       setFeedback('停止失败：' + err, 'fail');
@@ -303,15 +325,9 @@
     }
   });
 
-  const openReleasePage = async () => {
-    const app = backend();
-    if (!app) return;
+  const openReleasePage = () => {
     const url = (currentState.update && currentState.update.releaseUrl) || '';
-    try {
-      await app.OpenUpdateURL(url);
-    } catch (err) {
-      showToast('打开下载页失败：' + err);
-    }
+    return openGitHubURL(url, '打开下载页失败：');
   };
 
   function setUpdateButtonsBusy(busy) {
