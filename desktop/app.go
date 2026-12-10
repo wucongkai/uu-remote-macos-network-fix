@@ -17,35 +17,41 @@ import (
 	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/logger"
 	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/proxy"
 	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/tray"
+	"github.com/wucongkai/uu-remote-macos-network-fix/desktop/internal/updater"
 )
 
 // AppState is the full snapshot exposed to the frontend UI.
 type AppState struct {
-	Running       bool   `json:"running"`
-	Port          int    `json:"port"`
-	ListenAddr    string `json:"listenAddr"`
-	ActiveConns   int64  `json:"activeConns"`
-	TotalConns    int64  `json:"totalConns"`
-	AutoStartCore bool   `json:"autoStartCore"`
-	EnableP2P     bool   `json:"enableP2P"`
-	LoginStart    bool   `json:"loginStart"`
-	LogDir        string `json:"logDir"`
-	Platform      string `json:"platform"`
-	LastError     string `json:"lastError"`
+	Version       string               `json:"version"`
+	Running       bool                 `json:"running"`
+	Port          int                  `json:"port"`
+	ListenAddr    string               `json:"listenAddr"`
+	ActiveConns   int64                `json:"activeConns"`
+	TotalConns    int64                `json:"totalConns"`
+	AutoStartCore bool                 `json:"autoStartCore"`
+	EnableP2P     bool                 `json:"enableP2P"`
+	LoginStart    bool                 `json:"loginStart"`
+	LogDir        string               `json:"logDir"`
+	Platform      string               `json:"platform"`
+	LastError     string               `json:"lastError"`
+	Update        *updater.CheckResult `json:"update,omitempty"`
 }
 
 // App binds backend proxy control, connectivity testing, logs, and settings to Wails.
 type App struct {
 	ctx       context.Context
 	mu        sync.Mutex
+	version   string
 	cfg       config.Config
 	log       *logger.Logger
 	server    *proxy.Server
+	updater   *updater.Checker
+	update    *updater.CheckResult
 	lastError string
 }
 
 // NewApp initializes the application controller and proxy core.
-func NewApp() *App {
+func NewApp(version string) *App {
 	cfg := config.Load()
 	logDir := ""
 	if cfgDir, err := config.Dir(); err == nil {
@@ -56,9 +62,11 @@ func NewApp() *App {
 	srv.SetEnableP2P(cfg.EnableP2P)
 
 	app := &App{
-		cfg:    cfg,
-		log:    l,
-		server: srv,
+		version: updater.NormalizeVersion(version),
+		cfg:     cfg,
+		log:     l,
+		server:  srv,
+		updater: updater.NewChecker(goruntime.GOOS),
 	}
 	srv.SetStatsHook(func() {
 		app.emitState()
@@ -79,6 +87,7 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	autoStartCore := a.cfg.AutoStartCore
 	port := a.cfg.Port
+	loginInit := a.cfg.LoginStartInitialized
 	a.mu.Unlock()
 
 	tray.Start(tray.Callbacks{
@@ -88,10 +97,52 @@ func (a *App) startup(ctx context.Context) {
 	})
 
 	a.log.Info("应用已启动（平台: %s/%s）", goruntime.GOOS, goruntime.GOARCH)
+	if !loginInit {
+		if !autostart.IsEnabled() {
+			if err := autostart.Set(true); err != nil {
+				a.log.Warn("首次默认启用开机自启失败: %v", err)
+			} else {
+				a.log.Info("已默认启用开机自动启动")
+			}
+		}
+		if autostart.IsEnabled() {
+			a.mu.Lock()
+			a.cfg.LoginStartInitialized = true
+			_ = config.Save(a.cfg)
+			a.mu.Unlock()
+		}
+	}
 	if autoStartCore {
 		if err := a.StartProxy(port); err != nil {
 			a.log.Error("自动启动代理失败: %v", err)
 		}
+	}
+	a.emitState()
+	go a.checkUpdatesSilently(ctx)
+}
+
+func (a *App) checkUpdatesSilently(ctx context.Context) {
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	res, err := a.updater.Check(reqCtx, a.version)
+	if err != nil {
+		a.log.Info("启动自动检查更新未完成（已忽略）: %v", err)
+		return
+	}
+	a.mu.Lock()
+	copyRes := res
+	a.update = &copyRes
+	a.mu.Unlock()
+	if res.HasUpdate {
+		a.log.Info("检测到新版本：%s（当前 %s）", res.LatestVersion, res.CurrentVersion)
 	}
 	a.emitState()
 }
@@ -159,6 +210,11 @@ func (a *App) GetState() AppState {
 	a.mu.Lock()
 	cfg := a.cfg
 	lastErr := a.lastError
+	var updateCopy *updater.CheckResult
+	if a.update != nil {
+		u := *a.update
+		updateCopy = &u
+	}
 	a.mu.Unlock()
 
 	port := cfg.Port
@@ -166,6 +222,7 @@ func (a *App) GetState() AppState {
 		port = stats.Port
 	}
 	return AppState{
+		Version:       a.version,
 		Running:       stats.Running,
 		Port:          port,
 		ListenAddr:    fmt.Sprintf("127.0.0.1:%d", port),
@@ -177,6 +234,7 @@ func (a *App) GetState() AppState {
 		LogDir:        a.log.LogDir(),
 		Platform:      goruntime.GOOS,
 		LastError:     lastErr,
+		Update:        updateCopy,
 	}
 }
 
@@ -287,6 +345,12 @@ func (a *App) SetLoginStart(enabled bool) error {
 		a.log.Warn("设置开机自启失败: %v", err)
 		return err
 	}
+	a.mu.Lock()
+	if !a.cfg.LoginStartInitialized {
+		a.cfg.LoginStartInitialized = true
+		_ = config.Save(a.cfg)
+	}
+	a.mu.Unlock()
 	if enabled {
 		a.log.Info("已启用开机自动启动")
 	} else {
@@ -319,6 +383,40 @@ func (a *App) TestConnectivity() proxy.ConnectivityResult {
 	return res
 }
 
+// CheckForUpdates manually checks GitHub Releases for a newer desktop version.
+func (a *App) CheckForUpdates() updater.CheckResult {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	res, err := a.updater.Check(ctx, a.version)
+	if err != nil {
+		a.log.Warn("检查更新失败: %v", err)
+		return res
+	}
+	a.mu.Lock()
+	copyRes := res
+	a.update = &copyRes
+	a.mu.Unlock()
+	a.log.Info("检查更新：%s", res.Message)
+	a.emitState()
+	return res
+}
+
+// OpenUpdateURL opens the verified GitHub Release or download page in the default browser.
+func (a *App) OpenUpdateURL(targetURL string) error {
+	dest := a.updater.ReleasesPageURL()
+	if updater.IsSafeReleaseURL(targetURL) {
+		dest = targetURL
+	}
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		runtime.BrowserOpenURL(ctx, dest)
+		return nil
+	}
+	return fmt.Errorf("应用上下文尚未就绪")
+}
+
 // GetLogs returns all buffered log entries.
 func (a *App) GetLogs() []logger.Entry {
 	return a.log.Entries()
@@ -349,7 +447,14 @@ func (a *App) OpenLogDir() error {
 func (a *App) OpenUURemote() error {
 	switch goruntime.GOOS {
 	case "darwin":
-		appNames := []string{"UU远程", "UU 远程", "UU Remote", "GameViewer"}
+		bundleIDs := []string{"com.netease.uuremote", "com.netease.gameviewer"}
+		for _, id := range bundleIDs {
+			if err := exec.Command("open", "-b", id).Run(); err == nil {
+				a.log.Info("已打开应用：%s", id)
+				return nil
+			}
+		}
+		appNames := []string{"UURemote", "UU远程", "UU 远程", "UU Remote", "GameViewer"}
 		for _, name := range appNames {
 			if err := exec.Command("open", "-a", name).Run(); err == nil {
 				a.log.Info("已打开应用：%s", name)
@@ -358,15 +463,22 @@ func (a *App) OpenUURemote() error {
 		}
 		return fmt.Errorf("未在“应用程序”中找到 UU 远程，请手动打开")
 	case "windows":
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Netease", "GameViewer", "GameViewer.exe"),
-			filepath.Join(os.Getenv("ProgramFiles"), "Netease", "GameViewer", "GameViewer.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "NetEase", "UU远程", "UURemote.exe"),
-			filepath.Join(os.Getenv("ProgramFiles"), "NetEase", "UU远程", "UURemote.exe"),
-			filepath.Join(os.Getenv("LocalAppData"), "Netease", "GameViewer", "GameViewer.exe"),
+		baseDirs := []string{
+			os.Getenv("ProgramFiles(x86)"),
+			os.Getenv("ProgramFiles"),
+			os.Getenv("LocalAppData"),
 		}
-		for _, p := range candidates {
-			if p != "" {
+		relPaths := [][]string{
+			{"NetEase", "UURemote", "UURemote.exe"},
+			{"NetEase", "UU远程", "UURemote.exe"},
+			{"Netease", "GameViewer", "GameViewer.exe"},
+		}
+		for _, base := range baseDirs {
+			if base == "" {
+				continue
+			}
+			for _, rel := range relPaths {
+				p := filepath.Join(append([]string{base}, rel...)...)
 				if _, err := os.Stat(p); err == nil {
 					if err := exec.Command(p).Start(); err == nil {
 						a.log.Info("已打开 UU 远程：%s", p)

@@ -21,9 +21,13 @@
         </svg>
       </div>
       <div class="header-text">
-        <h1>UU 连接助手</h1>
+        <div class="title-row">
+          <h1>UU 连接助手</h1>
+          <span id="versionTag" class="version-tag"></span>
+        </div>
         <p class="subtitle">为杭电校园网提供稳定的本机连接适配</p>
       </div>
+      <button id="updateBadgeBtn" class="update-pill hidden" type="button" title="前往 GitHub Releases 下载新版本"></button>
     </header>
 
     <!-- 状态信息卡片 -->
@@ -47,16 +51,16 @@
       <button id="testBtn" class="mac-btn" type="button">检测连接</button>
     </div>
 
-    <!-- 登录自启选项 -->
+    <!-- 登录自启选项（首次运行默认开启） -->
     <label class="checkbox-row">
-      <input id="loginStartToggle" type="checkbox" />
+      <input id="loginStartToggle" type="checkbox" checked />
       <span>登录时自动启动适配服务</span>
     </label>
 
-    <!-- 可选 SOCKS5 UDP / P2P 转发模式（默认关闭） -->
+    <!-- SOCKS5 UDP / P2P 转发模式（桌面端默认开启） -->
     <label class="checkbox-row" title="开启后支持 SOCKS5 UDP ASSOCIATE 及 P2P 直连端口，可降低远程画面卡顿；仍仅监听 127.0.0.1 且拒绝本机回环目标">
-      <input id="enableP2PToggle" type="checkbox" />
-      <span>启用 SOCKS5 UDP / P2P 转发（降低画面卡顿，默认关闭）</span>
+      <input id="enableP2PToggle" type="checkbox" checked />
+      <span>启用 SOCKS5 UDP / P2P 转发（降低画面卡顿）</span>
     </label>
 
     <!-- 说明 / 检测结果 / 错误提示行 -->
@@ -107,6 +111,20 @@
               </tr>
             </tbody>
           </table>
+        </div>
+
+        <div class="sheet-section">
+          <div class="sheet-section-head">
+            <h3>版本与更新</h3>
+            <span id="modalVersionText" class="version-tag"></span>
+          </div>
+          <div class="update-row">
+            <span id="updateStatusText" class="sheet-hint update-status-text">启动时自动检查 GitHub 新版本</span>
+            <div class="update-actions">
+              <button id="checkUpdateBtn" class="mac-btn mac-btn-sm" type="button">检查更新</button>
+              <button id="downloadUpdateBtn" class="mac-btn mac-btn-primary mac-btn-sm hidden" type="button">前往下载</button>
+            </div>
+          </div>
         </div>
 
         <div class="sheet-section">

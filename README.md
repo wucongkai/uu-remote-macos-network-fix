@@ -36,7 +36,7 @@ UU 远程
 
 ### 方式一：桌面端应用 —— UU 连接助手（推荐，macOS / Windows 开箱即用）
 
-无需安装 Python，直接从本仓库的 [Releases 页面](https://github.com/wucongkai/uu-remote-macos-network-fix/releases) 下载对应平台绿色安装包（当前版本 `v0.1.03`）：
+无需安装 Python，直接从本仓库的 [Releases 页面](https://github.com/wucongkai/uu-remote-macos-network-fix/releases) 下载对应平台绿色安装包（当前版本 `v0.1.04`）：
 
 - **macOS（Apple Silicon & Intel 通用）**：下载 `UU-HDU-Fix-macos-universal.dmg`（或 `.zip`），拖入「应用程序」或直接双击运行。
   > 由于未使用付费 Apple 开发者证书公证，首次打开如提示“无法验证开发者”或“已损坏”，请在终端执行一次：
@@ -50,8 +50,9 @@ UU 远程
 - **一键启停与地址复制**：默认监听 `127.0.0.1:17891`（可在“使用说明”中自定义端口），支持一键复制代理地址或配置参数
 - **关闭窗口后台常驻**：点击关闭按钮（×）后，窗口隐藏，本机适配服务继续运行。单击 **macOS 顶部菜单栏图标** 或 **Windows 右下角系统托盘图标** 即可唤回原窗口。右键单击同一图标（macOS 也可按住 Control 单击）可打开菜单，切换服务或退出应用。macOS 也可通过 Dock 图标重新打开窗口。
 - **一键检测连接**：直接通过本机 SOCKS5 代理探测 `https://api.nrd.nie.163.com/` 并验证 TLS 证书
-- **登录时自动启动**：支持一键开启/关闭开机自启（macOS 写入 `~/Library/LaunchAgents`，Windows 写入 `HKCU\...\Run`）
-- **可选 SOCKS5 UDP / P2P 转发模式（默认关闭）**：若远控画面因退回 TCP 中转出现卡顿，可在主界面手动勾选「启用 SOCKS5 UDP / P2P 转发」，支持 RFC 1928 `UDP ASSOCIATE` 与局域网/公网 P2P 端口转发（实时生效，仍仅监听 `127.0.0.1` 且严格拒绝回环/链路本地/IPv6 目标）
+- **登录时自动启动**：首次启动默认开启，支持一键切换开机自启（macOS 写入 `~/Library/LaunchAgents`，Windows 写入 `HKCU\...\Run`）
+- **SOCKS5 UDP / P2P 转发模式（桌面端默认开启）**：支持 RFC 1928 `UDP ASSOCIATE` 与局域网/公网 P2P 端口转发，降低远控画面卡顿；可在主界面随时取消勾选切回仅 TCP `443` 严格模式（实时生效，仍仅监听 `127.0.0.1` 且严格拒绝回环/链路本地/IPv6 目标）
+- **自动检测更新**：启动后异步检查 GitHub Releases 最新版本（失败静默不打扰），发现新版本时在主界面提示并支持一键跳转下载，也可在“使用说明”弹窗内随时手动检查更新
 - **快捷操作**：支持一键打开 UU 远程，并在“使用说明”弹窗内查看代理填写步骤、实时日志及打开日志目录
 
 在 UU 远程 → 设置 → 网络代理 中填写：
@@ -67,7 +68,7 @@ UU 远程
 
 仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
 - 推送代码到 `main` 或发起 PR 时自动运行 Python 与 Go 单元测试，在 macOS 上生成 Universal 安装包，在 Linux Docker 容器中交叉编译并打包 Windows amd64 版本；
-- 推送以 `v` 开头的标签（例如 `git tag v0.1.03 && git push origin v0.1.03`）时，自动打包 `.dmg`、`.zip`、`.exe` 及 `SHA256SUMS.txt` 并发布到 **GitHub Releases**；
+- 推送以 `v` 开头的标签（例如 `git tag v0.1.04 && git push origin v0.1.04`）时，自动打包 `.dmg`、`.zip`、`.exe` 及 `SHA256SUMS.txt` 并发布到 **GitHub Releases**；
 - 也可以在 GitHub Actions 页面手动点击 `Run workflow` 触发构建并下载产物。
 
 ---
@@ -160,7 +161,7 @@ rm "$HOME/Library/LaunchAgents/local.uuremote.connection-repair.plist"
 ## 范围与限制
 
 - 本脚本主要针对**杭州电子科技大学校园网**下 UU 远程无法连接的问题，其他网络环境不一定需要或适用。
-- 默认模式下只建立到目标 `443` 端口的 TCP 隧道，不支持 UDP 转发、SOCKS5 UDP ASSOCIATE 或 IPv6 上游解析。若手动开启可选的「SOCKS5 UDP / P2P 转发模式」（桌面端勾选或命令行 `--enable-p2p`），则会额外放行 SOCKS5 `UDP ASSOCIATE` 与面向公网/RFC 1918 私网/CGNAT IPv4 的非 443 端口（仍始终仅监听 `127.0.0.1`，严格拒绝回环、链路本地、保留段及 IPv6，且域名白名单与 TLS 端到端校验不变）。
+- 命令行脚本默认只建立到目标 `443` 端口的 TCP 隧道，不支持 UDP 转发、SOCKS5 UDP ASSOCIATE 或 IPv6 上游解析。桌面端默认开启「SOCKS5 UDP / P2P 转发模式」（可随时取消勾选），命令行版可追加 `--enable-p2p` 开启，开启后会额外放行 SOCKS5 `UDP ASSOCIATE` 与面向公网/RFC 1918 私网/CGNAT IPv4 的非 443 端口（仍始终仅监听 `127.0.0.1`，严格拒绝回环、链路本地、保留段及 IPv6，且域名白名单与 TLS 端到端校验不变）。
 - 域名请求限定在 `163.com`、`netease.com`、`gameviewer.com`、`126.net`、`127.net` 及其子域。这些后缀范围比 UU 本身更广。
 - SOCKS5 也允许客户端直接请求公开 IP 的 `443` 端口；字面私有/回环地址会被拒绝。因此不能将它理解成严格按 UU 应用身份隔离的代理。
 - 本机代理不需要认证，本机其他进程也可以访问。不要将监听地址改为 `0.0.0.0` 后直接对外暴露。

@@ -6,6 +6,8 @@
   const el = {
     statusDot: $('statusDot'),
     statusHeading: $('statusHeading'),
+    versionTag: $('versionTag'),
+    updateBadgeBtn: $('updateBadgeBtn'),
     listenAddr: $('listenAddr'),
     copyInlineBtn: $('copyInlineBtn'),
     startBtn: $('startBtn'),
@@ -20,6 +22,10 @@
     closeGuideBtn: $('closeGuideBtn'),
     copySummaryBtn: $('copySummaryBtn'),
     modalPortText: $('modalPortText'),
+    modalVersionText: $('modalVersionText'),
+    updateStatusText: $('updateStatusText'),
+    checkUpdateBtn: $('checkUpdateBtn'),
+    downloadUpdateBtn: $('downloadUpdateBtn'),
     portInput: $('portInput'),
     savePortBtn: $('savePortBtn'),
     openLogDirBtn: $('openLogDirBtn'),
@@ -28,12 +34,14 @@
   };
 
   let currentState = {
+    version: '',
     running: false,
     port: 17891,
     listenAddr: '127.0.0.1:17891',
-    loginStart: false,
-    enableP2P: false,
+    loginStart: true,
+    enableP2P: true,
     lastError: '',
+    update: null,
   };
 
   let toastTimer = null;
@@ -66,9 +74,34 @@
     }
   }
 
+  function renderUpdate(update) {
+    if (!update) {
+      el.updateBadgeBtn.classList.add('hidden');
+      el.downloadUpdateBtn.classList.add('hidden');
+      return;
+    }
+    if (update.message) {
+      el.updateStatusText.textContent = update.message;
+    }
+    if (update.hasUpdate) {
+      el.updateBadgeBtn.textContent = `新版本 ${update.latestVersion} · 下载`;
+      el.updateBadgeBtn.classList.remove('hidden');
+      el.downloadUpdateBtn.classList.remove('hidden');
+    } else {
+      el.updateBadgeBtn.classList.add('hidden');
+      el.downloadUpdateBtn.classList.add('hidden');
+    }
+  }
+
   function renderState(state) {
     if (!state) return;
     currentState = state;
+
+    if (state.version) {
+      el.versionTag.textContent = state.version;
+      el.modalVersionText.textContent = state.version;
+    }
+    renderUpdate(state.update);
 
     el.statusDot.className = 'status-dot ' + (state.running ? 'running' : 'stopped');
     el.statusHeading.textContent = state.running ? '应用版适配服务运行中' : '应用版适配服务已停止';
@@ -250,6 +283,41 @@
       showToast('端口已更新为 ' + port);
     } catch (err) {
       showToast('更新端口失败：' + err);
+    }
+  });
+
+  const openReleasePage = async () => {
+    const app = backend();
+    if (!app) return;
+    const url = (currentState.update && currentState.update.releaseUrl) || '';
+    try {
+      await app.OpenUpdateURL(url);
+    } catch (err) {
+      showToast('打开下载页失败：' + err);
+    }
+  };
+  el.updateBadgeBtn.addEventListener('click', openReleasePage);
+  el.downloadUpdateBtn.addEventListener('click', openReleasePage);
+
+  el.checkUpdateBtn.addEventListener('click', async () => {
+    const app = backend();
+    if (!app) return;
+    el.checkUpdateBtn.disabled = true;
+    el.checkUpdateBtn.textContent = '检查中...';
+    el.updateStatusText.textContent = '正在连接 GitHub 检查最新版本...';
+    try {
+      const res = await app.CheckForUpdates();
+      if (res && res.checked) {
+        currentState.update = res;
+        renderUpdate(res);
+      } else if (res && res.message) {
+        el.updateStatusText.textContent = res.message;
+      }
+    } catch (err) {
+      el.updateStatusText.textContent = '检查更新失败：' + err;
+    } finally {
+      el.checkUpdateBtn.disabled = false;
+      el.checkUpdateBtn.textContent = '检查更新';
     }
   });
 

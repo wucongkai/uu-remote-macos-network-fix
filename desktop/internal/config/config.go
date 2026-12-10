@@ -14,9 +14,10 @@ const (
 
 // Config holds persisted user settings for the desktop application.
 type Config struct {
-	Port          int  `json:"port"`
-	AutoStartCore bool `json:"autoStartCore"`
-	EnableP2P     bool `json:"enableP2P"`
+	Port                  int  `json:"port"`
+	AutoStartCore         bool `json:"autoStartCore"`
+	EnableP2P             bool `json:"enableP2P"`
+	LoginStartInitialized bool `json:"loginStartInitialized"`
 }
 
 // Default returns the default application configuration.
@@ -24,7 +25,7 @@ func Default() Config {
 	return Config{
 		Port:          DefaultPort,
 		AutoStartCore: true,
-		EnableP2P:     false,
+		EnableP2P:     true,
 	}
 }
 
