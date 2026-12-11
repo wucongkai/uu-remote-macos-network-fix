@@ -28,7 +28,11 @@ const (
 	maxMetadataBytes = 256 * 1024
 	maxChecksumBytes = 64 * 1024
 	maxAssetBytes    = 100 * 1024 * 1024
+
+	rateLimitMessage = "GitHub 检查更新受限，请稍后重试或手动前往 Releases"
 )
+
+var errRateLimited = errors.New("github rate limit exceeded")
 
 // CheckResult describes the outcome of checking GitHub Releases for a newer version.
 type CheckResult struct {
@@ -109,16 +113,216 @@ func (c *Checker) ReleasesPageURL() string {
 }
 
 func (c *Checker) isAllowedURL(raw string) bool {
+	if IsSafeReleaseURL(raw) {
+		return true
+	}
 	if c.allowInsecureTestURLs {
 		u, err := url.Parse(raw)
-		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return false
+		}
+		host := strings.ToLower(u.Hostname())
+		return host == "127.0.0.1" || host == "::1" || host == "localhost"
 	}
-	return IsSafeReleaseURL(raw)
+	return false
+}
+
+func (c *Checker) userAgent(current string) string {
+	return "UU-HDU-Fix/" + strings.TrimPrefix(NormalizeVersion(current), "v")
+}
+
+func (c *Checker) baseCheckClient() *http.Client {
+	if c.Client != nil {
+		return c.Client
+	}
+	return &http.Client{Timeout: 6 * time.Second}
+}
+
+func (c *Checker) buildNoRedirectClient(base *http.Client) *http.Client {
+	var transport http.RoundTripper
+	timeout := 6 * time.Second
+	if base != nil {
+		transport = base.Transport
+		if base.Timeout > 0 {
+			timeout = base.Timeout
+		}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func isRateLimitResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	return resp.StatusCode == http.StatusForbidden &&
+		strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0"
 }
 
 // Check queries the latest GitHub Release and compares it against currentVersion.
+// It prefers the GitHub web /releases/latest redirect + SHA256SUMS.txt path to avoid
+// the unauthenticated REST API rate limit (60 req/hr per shared exit IP), and falls
+// back to the REST API if the web path is unavailable.
 func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult, error) {
 	current := NormalizeVersion(currentVersion)
+	webRes, webErr := c.checkViaWeb(ctx, current)
+	if webErr == nil {
+		return webRes, nil
+	}
+	if ctx.Err() != nil {
+		return webRes, webErr
+	}
+
+	apiRes, apiErr := c.checkViaAPI(ctx, current)
+	if apiErr == nil {
+		return apiRes, nil
+	}
+	if errors.Is(webErr, errRateLimited) {
+		return webRes, webErr
+	}
+	if errors.Is(apiErr, errRateLimited) {
+		return apiRes, apiErr
+	}
+	return webRes, webErr
+}
+
+func (c *Checker) checkViaWeb(ctx context.Context, current string) (CheckResult, error) {
+	webBase := strings.TrimRight(c.WebBase, "/")
+	if webBase == "" {
+		webBase = DefaultWebBase
+	}
+	repo := strings.Trim(c.Repo, "/")
+	if repo == "" {
+		repo = DefaultRepo
+	}
+	fallbackURL := c.ReleasesPageURL()
+	res := CheckResult{
+		CurrentVersion: current,
+		ReleaseURL:     fallbackURL,
+		DownloadURL:    fallbackURL,
+	}
+
+	endpoint := fmt.Sprintf("%s/%s/releases/latest", webBase, repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		res.Message = "检查更新失败"
+		return res, err
+	}
+	req.Header.Set("User-Agent", c.userAgent(current))
+
+	resp, err := c.buildNoRedirectClient(c.baseCheckClient()).Do(req)
+	if err != nil {
+		res.Message = "无法连接 GitHub，请稍后重试"
+		return res, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	if isRateLimitResponse(resp) {
+		res.Message = rateLimitMessage
+		return res, fmt.Errorf("%w: HTTP %d", errRateLimited, resp.StatusCode)
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		res.Message = fmt.Sprintf("检查更新失败（HTTP %d）", resp.StatusCode)
+		return res, fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" {
+		res.Message = "解析更新信息失败"
+		return res, errors.New("missing redirect location")
+	}
+	targetURL, err := req.URL.Parse(loc)
+	if err != nil || !c.isAllowedURL(targetURL.String()) {
+		res.Message = "解析更新信息失败"
+		return res, fmt.Errorf("untrusted release redirect location: %q", loc)
+	}
+
+	rawTag, noReleases, ok := parseLatestReleaseRedirectPath(targetURL.Path, repo)
+	if !ok {
+		res.Message = "解析更新信息失败"
+		return res, fmt.Errorf("unexpected release redirect path: %q", targetURL.Path)
+	}
+	res.Checked = true
+	if noReleases {
+		res.LatestVersion = current
+		res.Message = fmt.Sprintf("当前已是最新版本（%s）", current)
+		return res, nil
+	}
+
+	latest := NormalizeVersion(rawTag)
+	res.LatestVersion = latest
+	res.ReleaseURL = targetURL.String()
+	res.DownloadURL = res.ReleaseURL
+
+	cmp, ok := CompareVersions(current, latest)
+	if !(ok && cmp < 0) {
+		res.HasUpdate = false
+		res.Message = fmt.Sprintf("当前已是最新版本（%s）", current)
+		return res, nil
+	}
+
+	res.HasUpdate = true
+	res.Message = fmt.Sprintf("发现新版本 %s（当前 %s）", latest, current)
+
+	checksumURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, url.PathEscape(rawTag))
+	if c.isAllowedURL(checksumURL) {
+		safeClient := c.buildSafeClient(c.baseCheckClient(), 6*time.Second)
+		if data, err := c.fetchChecksumFile(ctx, safeClient, checksumURL, current); err == nil {
+			names := extractSHA256SumAssets(data)
+			assets := make([]githubAsset, 0, len(names))
+			for _, name := range names {
+				assets = append(assets, githubAsset{
+					Name:               name,
+					BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, url.PathEscape(rawTag), url.PathEscape(name)),
+				})
+			}
+			assetName, assetURL := c.pickAutoInstallAsset(assets)
+			if assetName != "" && assetURL != "" {
+				res.AssetName = assetName
+				res.DownloadURL = assetURL
+				res.ChecksumURL = checksumURL
+				res.CanAutoInstall = (c.GOOS == "darwin" || c.GOOS == "windows") &&
+					c.isAllowedURL(res.DownloadURL) &&
+					c.isAllowedURL(res.ChecksumURL)
+			}
+		}
+	}
+	return res, nil
+}
+
+func parseLatestReleaseRedirectPath(rawPath, repo string) (tag string, noReleases bool, ok bool) {
+	p := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	relPrefix := "/" + strings.Trim(repo, "/") + "/releases"
+	if strings.EqualFold(p, relPrefix) {
+		return "", true, true
+	}
+	tagPrefix := relPrefix + "/tag/"
+	if len(p) <= len(tagPrefix) || !strings.EqualFold(p[:len(tagPrefix)], tagPrefix) {
+		return "", false, false
+	}
+	decoded, err := url.PathUnescape(p[len(tagPrefix):])
+	if err != nil {
+		return "", false, false
+	}
+	decoded = strings.TrimSpace(decoded)
+	if decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, `/\`) {
+		return "", false, false
+	}
+	return decoded, false, true
+}
+
+func (c *Checker) checkViaAPI(ctx context.Context, current string) (CheckResult, error) {
 	fallbackURL := c.ReleasesPageURL()
 	res := CheckResult{
 		CurrentVersion: current,
@@ -130,14 +334,11 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult
 	if apiBase == "" {
 		apiBase = DefaultAPIBase
 	}
-	repo := c.Repo
+	repo := strings.Trim(c.Repo, "/")
 	if repo == "" {
 		repo = DefaultRepo
 	}
-	client := c.Client
-	if client == nil {
-		client = &http.Client{Timeout: 6 * time.Second}
-	}
+	client := c.baseCheckClient()
 
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -146,7 +347,7 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult
 		return res, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "UU-HDU-Fix/"+strings.TrimPrefix(current, "v"))
+	req.Header.Set("User-Agent", c.userAgent(current))
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -155,6 +356,10 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (CheckResult
 	}
 	defer resp.Body.Close()
 
+	if isRateLimitResponse(resp) {
+		res.Message = rateLimitMessage
+		return res, fmt.Errorf("%w: HTTP %d", errRateLimited, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		res.Message = fmt.Sprintf("检查更新失败（HTTP %d）", resp.StatusCode)
 		return res, fmt.Errorf("unexpected status %d", resp.StatusCode)
@@ -347,8 +552,12 @@ func (c *Checker) buildSafeDownloadClient() *http.Client {
 	if base == nil {
 		base = c.Client
 	}
+	return c.buildSafeClient(base, 3*time.Minute)
+}
+
+func (c *Checker) buildSafeClient(base *http.Client, defaultTimeout time.Duration) *http.Client {
 	var transport http.RoundTripper
-	timeout := 3 * time.Minute
+	timeout := defaultTimeout
 	if base != nil {
 		transport = base.Transport
 		if base.Timeout > 0 {
@@ -370,26 +579,59 @@ func (c *Checker) buildSafeDownloadClient() *http.Client {
 	}
 }
 
-func (c *Checker) fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumURL, assetName, currentVersion string) (string, error) {
+func (c *Checker) fetchChecksumFile(ctx context.Context, client *http.Client, checksumURL, currentVersion string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	req.Header.Set("User-Agent", "UU-HDU-Fix/"+strings.TrimPrefix(NormalizeVersion(currentVersion), "v"))
+	req.Header.Set("User-Agent", c.userAgent(currentVersion))
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
+	return io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
+}
+
+func (c *Checker) fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumURL, assetName, currentVersion string) (string, error) {
+	data, err := c.fetchChecksumFile(ctx, client, checksumURL, currentVersion)
 	if err != nil {
 		return "", err
 	}
 	return ParseSHA256Sums(data, assetName)
+}
+
+func extractSHA256SumAssets(data []byte) []string {
+	var names []string
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		if len(hash) != 64 {
+			continue
+		}
+		if _, err := hex.DecodeString(hash); err != nil {
+			continue
+		}
+		rawName := strings.TrimPrefix(fields[1], "*")
+		name := filepath.Base(rawName)
+		if name == "" || name == "." || name == ".." || name != rawName || strings.ContainsAny(name, `/\`) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // ParseSHA256Sums extracts the expected 64-character lowercase hex SHA256 digest for assetName.

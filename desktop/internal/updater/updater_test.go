@@ -120,7 +120,7 @@ func TestCheckerDetectsNewReleaseAndPicksAutoInstallAsset(t *testing.T) {
 	macChecker := &Checker{
 		Repo:    DefaultRepo,
 		APIBase: srv.URL,
-		WebBase: DefaultWebBase,
+		WebBase: srv.URL,
 		GOOS:    "darwin",
 		Client:  srv.Client(),
 	}
@@ -138,7 +138,7 @@ func TestCheckerDetectsNewReleaseAndPicksAutoInstallAsset(t *testing.T) {
 	winChecker := &Checker{
 		Repo:    DefaultRepo,
 		APIBase: srv.URL,
-		WebBase: DefaultWebBase,
+		WebBase: srv.URL,
 		GOOS:    "windows",
 		Client:  srv.Client(),
 	}
@@ -156,6 +156,173 @@ func TestCheckerDetectsNewReleaseAndPicksAutoInstallAsset(t *testing.T) {
 	}
 	if sameRes.HasUpdate {
 		t.Fatalf("expected HasUpdate=false for same version, got %+v", sameRes)
+	}
+}
+
+func TestCheckerPrefersWebRedirectAndAvoidsAPI(t *testing.T) {
+	sumMac := strings.Repeat("a", 64)
+	sumWin := strings.Repeat("b", 64)
+	apiCalls := 0
+	checksumCalls := 0
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wucongkai/uu-remote-macos-network-fix/releases/latest":
+			http.Redirect(w, r, "/wucongkai/uu-remote-macos-network-fix/releases/tag/v0.1.10", http.StatusFound)
+		case "/wucongkai/uu-remote-macos-network-fix/releases/download/v0.1.10/SHA256SUMS.txt":
+			checksumCalls++
+			// Simulate GitHub asset download redirecting to release-assets host.
+			http.Redirect(w, r, srv.URL+"/cdn/SHA256SUMS.txt", http.StatusFound)
+		case "/cdn/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  UU-HDU-Fix-macos-universal.zip\n%s  UU-HDU-Fix-windows-amd64.exe\n", sumMac, sumWin)
+		case "/repos/wucongkai/uu-remote-macos-network-fix/releases/latest":
+			apiCalls++
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	macChecker := &Checker{
+		Repo:                  DefaultRepo,
+		APIBase:               srv.URL,
+		WebBase:               srv.URL,
+		GOOS:                  "darwin",
+		Client:                srv.Client(),
+		allowInsecureTestURLs: true,
+	}
+	res, err := macChecker.Check(context.Background(), "v0.1.09")
+	if err != nil {
+		t.Fatalf("web Check failed: %v", err)
+	}
+	if apiCalls != 0 {
+		t.Fatalf("expected web check to bypass REST API, got apiCalls=%d", apiCalls)
+	}
+	if !res.Checked || !res.HasUpdate || !res.CanAutoInstall {
+		t.Fatalf("expected web Check to detect auto-installable update, got %+v", res)
+	}
+	if res.LatestVersion != "v0.1.10" || res.AssetName != "UU-HDU-Fix-macos-universal.zip" {
+		t.Fatalf("unexpected web Check metadata: %+v", res)
+	}
+	wantDownload := srv.URL + "/wucongkai/uu-remote-macos-network-fix/releases/download/v0.1.10/UU-HDU-Fix-macos-universal.zip"
+	wantChecksum := srv.URL + "/wucongkai/uu-remote-macos-network-fix/releases/download/v0.1.10/SHA256SUMS.txt"
+	if res.DownloadURL != wantDownload || res.ChecksumURL != wantChecksum {
+		t.Fatalf("unexpected URLs: download=%q checksum=%q", res.DownloadURL, res.ChecksumURL)
+	}
+
+	winChecker := &Checker{
+		Repo:                  DefaultRepo,
+		APIBase:               srv.URL,
+		WebBase:               srv.URL,
+		GOOS:                  "windows",
+		Client:                srv.Client(),
+		allowInsecureTestURLs: true,
+	}
+	winRes, err := winChecker.Check(context.Background(), "v0.1.09")
+	if err != nil {
+		t.Fatalf("windows web Check failed: %v", err)
+	}
+	if !winRes.CanAutoInstall || winRes.AssetName != "UU-HDU-Fix-windows-amd64.exe" {
+		t.Fatalf("unexpected windows web Check result: %+v", winRes)
+	}
+
+	// Up-to-date check should skip fetching SHA256SUMS.txt altogether.
+	beforeChecksumCalls := checksumCalls
+	sameRes, err := macChecker.Check(context.Background(), "v0.1.10")
+	if err != nil {
+		t.Fatalf("up-to-date web Check failed: %v", err)
+	}
+	if sameRes.HasUpdate || !sameRes.Checked {
+		t.Fatalf("expected up-to-date result, got %+v", sameRes)
+	}
+	if checksumCalls != beforeChecksumCalls {
+		t.Fatalf("expected no SHA256SUMS.txt fetch when already up-to-date")
+	}
+}
+
+func TestCheckerWebNoReleasesAndMissingChecksum(t *testing.T) {
+	noReleaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wucongkai/uu-remote-macos-network-fix/releases/latest" {
+			http.Redirect(w, r, "/wucongkai/uu-remote-macos-network-fix/releases", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer noReleaseSrv.Close()
+
+	c1 := &Checker{
+		Repo:                  DefaultRepo,
+		APIBase:               noReleaseSrv.URL,
+		WebBase:               noReleaseSrv.URL,
+		GOOS:                  "darwin",
+		Client:                noReleaseSrv.Client(),
+		allowInsecureTestURLs: true,
+	}
+	res1, err := c1.Check(context.Background(), "v0.1.09")
+	if err != nil || !res1.Checked || res1.HasUpdate {
+		t.Fatalf("expected Checked=true HasUpdate=false when repo has no releases, got res=%+v err=%v", res1, err)
+	}
+
+	missingChecksumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wucongkai/uu-remote-macos-network-fix/releases/latest" {
+			http.Redirect(w, r, "/wucongkai/uu-remote-macos-network-fix/releases/tag/v0.1.10", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer missingChecksumSrv.Close()
+
+	c2 := &Checker{
+		Repo:                  DefaultRepo,
+		APIBase:               missingChecksumSrv.URL,
+		WebBase:               missingChecksumSrv.URL,
+		GOOS:                  "darwin",
+		Client:                missingChecksumSrv.Client(),
+		allowInsecureTestURLs: true,
+	}
+	res2, err := c2.Check(context.Background(), "v0.1.09")
+	if err != nil {
+		t.Fatalf("expected graceful fallback to manual download when SHA256SUMS.txt missing, got err=%v", err)
+	}
+	if !res2.HasUpdate || res2.CanAutoInstall || res2.DownloadURL != res2.ReleaseURL {
+		t.Fatalf("expected HasUpdate=true CanAutoInstall=false with release page fallback, got %+v", res2)
+	}
+}
+
+func TestCheckerRejectsUntrustedWebRedirectAndReportsRateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wucongkai/uu-remote-macos-network-fix/releases/latest":
+			http.Redirect(w, r, "https://evil.example/wucongkai/uu-remote-macos-network-fix/releases/tag/v9.9.9", http.StatusFound)
+		case "/repos/wucongkai/uu-remote-macos-network-fix/releases/latest":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	checker := &Checker{
+		Repo:                  DefaultRepo,
+		APIBase:               srv.URL,
+		WebBase:               srv.URL,
+		GOOS:                  "darwin",
+		Client:                srv.Client(),
+		allowInsecureTestURLs: true,
+	}
+	res, err := checker.Check(context.Background(), "v0.1.09")
+	if err == nil {
+		t.Fatal("expected error when web redirect is untrusted and API is rate-limited")
+	}
+	if res.Checked || res.HasUpdate {
+		t.Fatalf("expected Checked=false HasUpdate=false, got %+v", res)
+	}
+	if res.Message != rateLimitMessage {
+		t.Fatalf("expected friendly rate limit message %q, got %q", rateLimitMessage, res.Message)
 	}
 }
 
@@ -237,6 +404,10 @@ func TestDownloadAndVerifySuccessAndMismatch(t *testing.T) {
 
 func TestCheckerSanitizesUntrustedURLsAndIgnoresPrerelease(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/wucongkai/uu-remote-macos-network-fix/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(githubRelease{
 			TagName: "v0.1.05",
 			HTMLURL: "https://evil.example/release",
@@ -257,7 +428,7 @@ func TestCheckerSanitizesUntrustedURLsAndIgnoresPrerelease(t *testing.T) {
 	checker := &Checker{
 		Repo:    DefaultRepo,
 		APIBase: srv.URL,
-		WebBase: DefaultWebBase,
+		WebBase: srv.URL,
 		GOOS:    "darwin",
 		Client:  srv.Client(),
 	}
@@ -265,12 +436,16 @@ func TestCheckerSanitizesUntrustedURLsAndIgnoresPrerelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Check failed: %v", err)
 	}
-	wantFallback := "https://github.com/wucongkai/uu-remote-macos-network-fix/releases"
+	wantFallback := srv.URL + "/wucongkai/uu-remote-macos-network-fix/releases"
 	if res.ReleaseURL != wantFallback || res.DownloadURL != wantFallback || res.CanAutoInstall {
 		t.Fatalf("expected untrusted URLs to disable auto-install and fall back, got %+v", res)
 	}
 
 	preSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/wucongkai/uu-remote-macos-network-fix/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(githubRelease{
 			TagName:    "v0.2.0-rc1",
 			Prerelease: true,
@@ -279,6 +454,7 @@ func TestCheckerSanitizesUntrustedURLsAndIgnoresPrerelease(t *testing.T) {
 	defer preSrv.Close()
 
 	checker.APIBase = preSrv.URL
+	checker.WebBase = preSrv.URL
 	checker.Client = preSrv.Client()
 	preRes, err := checker.Check(context.Background(), "0.1.04")
 	if err != nil {
@@ -298,7 +474,7 @@ func TestCheckerHandlesHTTPError(t *testing.T) {
 	checker := &Checker{
 		Repo:    DefaultRepo,
 		APIBase: srv.URL,
-		WebBase: DefaultWebBase,
+		WebBase: srv.URL,
 		GOOS:    "darwin",
 		Client:  srv.Client(),
 	}
