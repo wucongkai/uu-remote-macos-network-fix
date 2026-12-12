@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UU 连接助手</string>
+    <string name="app_subtitle">杭电校园网 UU 远程修复（免代理设置）</string>
+    <string name="tile_label">UU 修复</string>
+
+    <string name="status_stopped">未启动</string>
+    <string name="status_running">修复运行中</string>
+    <string name="action_start">启动修复</string>
+    <string name="action_stop">停止修复</string>
+    <string name="action_select_app">选择应用</string>
+    <string name="action_open_uu">打开 UU 远程</string>
+    <string name="action_probe">检测连接</string>
+    <string name="action_clear_logs">清空日志</string>
+    <string name="action_copy_logs">复制日志</string>
+
+    <string name="label_target_app">仅接管应用（分应用 VPN）</string>
+    <string name="label_bypass_lan">校园局域网直连（Android 13+ 降低 P2P 延迟）</string>
+    <string name="label_stats_template">活跃连接 %1$d · 累计 %2$d · DNS %3$d</string>
+    <string name="label_logs">运行日志</string>
+    <string name="hint_no_uu_found">未自动检测到 UU 远程，请点击“选择应用”手动指定</string>
+    <string name="hint_privacy">仅通过本机分应用 VPN 接管所选应用；不解密 TLS、不安装证书、不影响手机其他应用。</string>
+
+    <string name="notif_channel_name">UU 连接修复服务</string>
+    <string name="notif_title">UU 连接助手运行中</string>
+    <string name="notif_text_template">正在为 %1$s 修复校园网连接</string>
+    <string name="notif_action_stop">停止</string>
+</resources>

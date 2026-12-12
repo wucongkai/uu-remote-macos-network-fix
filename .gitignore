@@ -12,3 +12,10 @@ desktop/build/bin/
 desktop/build/darwin/
 desktop/build/windows/
 desktop/frontend/wailsjs/
+android/.gradle/
+android/.idea/
+android/local.properties
+android/app/build/
+android/app/libs/*.aar
+android/app/libs/*.jar
+android/dist/
