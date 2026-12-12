@@ -1,8 +1,8 @@
 # UU 远程连接修复（杭州电子科技大学校园网）
 
-用于解决连接**杭州电子科技大学（HDU）校园网**后无法正常使用 UU 远程的问题，**macOS 和 Windows 均受影响且均适用**。
+用于解决连接**杭州电子科技大学（HDU）校园网**后无法正常使用 UU 远程的问题，提供 **macOS / Windows 桌面端、Android 客户端与 Python 命令行脚本**。
 
-> 仓库名称中带有 `macos` 是因为最初在 macOS 环境下排查并创建；目前同时提供 **macOS / Windows 桌面端（UU 连接助手）** 与跨平台 Python 命令行脚本。
+> 仓库名称中带有 `macos` 是因为最初在 macOS 环境下排查并创建；目前同时提供 **macOS / Windows 桌面端（UU 连接助手）**、**Android 免代理分应用修复端（`android/`）** 与跨平台 Python 命令行脚本。
 
 ## 解决的是什么问题
 
@@ -45,6 +45,18 @@ UU 远程
   > ```
 - **Windows（64 位单文件绿色版）**：下载 `UU-HDU-Fix-windows-amd64.exe` 直接双击运行（或下载 `.zip` 解压后运行）。
   > 首次运行如弹出 Windows SmartScreen 提示，点击“更多信息 → 仍要运行”即可。
+- **Android（Android 7.0+，免 Root / 免应用内代理设置）**：下载 `UU-HDU-Fix-android.apk` 安装并打开。由于安卓版 UU 远程没有手动代理选项，本客户端通过系统原生 **`VpnService` + 分应用路由（`addAllowedApplication`）** 仅接管 UU 远程这一个 App 的流量，复用与桌面端相同的 Go 协议核心（TCP DNS 解析与故障回退、TCP `443` 首包 TLS 拆包、UDP P2P 透明转发、Android 13+ 局域网直连），**不解密 TLS、不安装证书、不影响手机其他 App**，并支持下拉状态栏快捷开关（Quick Settings Tile）。
+  > 注意：受安卓系统限制，同一时间只能开启一个 VPN 服务；开启修复期间会暂时断开其他 VPN 应用。
+
+#### 本地构建 Android APK（需 Go 1.26、JDK 17、Android SDK/NDK 与 `gomobile`）
+
+```sh
+# 1. 编译 Go TUN 核心为 AAR（android/app/libs/uucore.aar）
+./android/scripts/build_core.sh
+
+# 2. 构建并打包 APK（android/app/build/outputs/apk/release/app-release.apk）
+cd android && gradle assembleRelease
+```
 
 桌面端内置功能：
 - **一键启停与地址复制**：默认监听 `127.0.0.1:17891`（可在“使用说明”中自定义端口），支持一键复制代理地址或配置参数
@@ -172,8 +184,10 @@ rm "$HOME/Library/LaunchAgents/local.uuremote.connection-repair.plist"
 
 | 文件 | 用途 |
 | --- | --- |
+| `core/` | 跨端共享的纯 Go 协议核心（域名白名单、公网/P2P IP 过滤、TCP DNS 解析、首包 TLS 拆包与连通性探测） |
 | `desktop/` | Go + Wails 跨平台桌面应用源码（macOS / Windows） |
-| `.github/workflows/release.yml` | GitHub Actions 自动测试、双平台打包与 Release 发布流水线 |
+| `android/` | Android 客户端（Kotlin `VpnService` 分应用隧道 + Go `gVisor netstack` 核心 `android/core/`） |
+| `.github/workflows/release.yml` | GitHub Actions 自动测试、macOS / Windows / Android 三端打包与 Release 发布流水线 |
 | `uu_connection_proxy.py` | 跨平台（macOS / Windows）Python 命令行本地代理脚本 |
 | `docs/diagnosis.md` | 最初在 macOS 上的排查现象、对照实验与结论 |
 | `examples/local.uuremote.connection-repair.plist` | macOS Python 版登录自动启动模板（需自行填写路径） |

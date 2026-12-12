@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#2563EB</color>
+    <color name="brand_primary_dark">#1D4ED8</color>
+    <color name="brand_surface">#F8FAFC</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="status_running">#16A34A</color>
+    <color name="status_stopped">#64748B</color>
+    <color name="danger">#DC2626</color>
+    <color name="log_bg">#0F172A</color>
+    <color name="log_text">#E2E8F0</color>
+    <color name="launcher_bg">#2563EB</color>
+</resources>

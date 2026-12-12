@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/wucongkai/uu-remote-macos-network-fix/core"
 )
 
 // Logger is the minimal logging interface used by the proxy server.
@@ -34,85 +36,29 @@ func (noopLogger) Error(string, ...any) {}
 
 var (
 	// AllowedSuffixes matches the domain allowlist from uu_connection_proxy.py.
-	AllowedSuffixes = []string{
-		"163.com",
-		"netease.com",
-		"gameviewer.com",
-		"126.net",
-		"127.net",
-	}
+	AllowedSuffixes = core.AllowedSuffixes
 
 	// DefaultDNSServers are queried over TCP port 53 to bypass broken UDP DNS paths.
 	// Includes public resolvers and HDU campus DNS servers so failover can discover
 	// reachable regional nodes when a single resolver returns an unreachable IP.
-	DefaultDNSServers = []string{
-		"223.5.5.5:53",
-		"210.32.32.1:53",
-		"210.32.32.10:53",
-		"119.29.29.29:53",
-	}
-
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
-	nonGlobalPrefixes = mustParsePrefixes(
-		"0.0.0.0/8",
-		"100.64.0.0/10",
-		"192.0.0.0/24",
-		"192.0.2.0/24",
-		"198.18.0.0/15",
-		"198.51.100.0/24",
-		"203.0.113.0/24",
-		"240.0.0.0/4",
-		"255.255.255.255/32",
-		"2001:db8::/32",
-	)
+	DefaultDNSServers = core.DefaultDNSServers
 )
-
-func mustParsePrefixes(cidrs ...string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
-	}
-	return out
-}
 
 // IsGlobalIP reports whether addr is a publicly routable IP address.
 func IsGlobalIP(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
-		return false
-	}
-	for _, p := range nonGlobalPrefixes {
-		if p.Contains(addr) {
-			return false
-		}
-	}
-	return true
+	return core.IsGlobalIP(addr)
 }
 
 // IsP2PAllowedIP reports whether addr is an IPv4 address permitted in opt-in P2P mode:
 // publicly routable IPv4, RFC 1918 private LAN/campus IPv4, or RFC 6598 CGNAT IPv4.
 // Loopback, link-local, multicast, broadcast, reserved, and IPv6 addresses are always rejected.
 func IsP2PAllowedIP(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.IsValid() || !addr.Is4() {
-		return false
-	}
-	if IsGlobalIP(addr) {
-		return true
-	}
-	return addr.IsPrivate() || cgnatPrefix.Contains(addr)
+	return core.IsP2PAllowedIP(addr)
 }
 
 // AllowedHost reports whether host matches one of the allowed UU / NetEase domain suffixes.
 func AllowedHost(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	for _, suffix := range AllowedSuffixes {
-		if h == suffix || strings.HasSuffix(h, "."+suffix) {
-			return true
-		}
-	}
-	return false
+	return core.AllowedHost(host)
 }
 
 type dnsCacheEntry struct {
@@ -840,111 +786,11 @@ func buildSOCKS5UDPPacket(ip4 net.IP, port int, payload []byte) []byte {
 // plaintext record framing into 1 byte + (N-1) bytes with a short delay.
 // The TLS handshake transcript, SNI, certificates, and encrypted traffic are untouched.
 func ForwardInitial(clientReader io.Reader, clientConn net.Conn, upstream io.Writer, delay time.Duration) error {
-	if clientConn != nil {
-		_ = clientConn.SetReadDeadline(time.Now().Add(8 * time.Second))
-	}
-	var first [1]byte
-	if _, err := io.ReadFull(clientReader, first[:]); err != nil {
-		return err
-	}
-	if first[0] != 0x16 {
-		_, err := upstream.Write(first[:])
-		return err
-	}
-
-	var rest [4]byte
-	if _, err := io.ReadFull(clientReader, rest[:]); err != nil {
-		return err
-	}
-	var header [5]byte
-	header[0] = first[0]
-	copy(header[1:], rest[:])
-
-	size := int(binary.BigEndian.Uint16(header[3:5]))
-	if size > 18432 {
-		return errors.New("oversized TLS record")
-	}
-	payload := make([]byte, size)
-	if _, err := io.ReadFull(clientReader, payload); err != nil {
-		return err
-	}
-
-	const cut = 1
-	if !(0 < cut && cut < size) {
-		full := make([]byte, 5+size)
-		copy(full[:5], header[:])
-		copy(full[5:], payload)
-		_, err := upstream.Write(full)
-		return err
-	}
-
-	part1 := make([]byte, 5+cut)
-	copy(part1[:3], header[:3])
-	binary.BigEndian.PutUint16(part1[3:5], uint16(cut))
-	copy(part1[5:], payload[:cut])
-
-	part2 := make([]byte, 5+(size-cut))
-	copy(part2[:3], header[:3])
-	binary.BigEndian.PutUint16(part2[3:5], uint16(size-cut))
-	copy(part2[5:], payload[cut:])
-
-	if _, err := upstream.Write(part1); err != nil {
-		return err
-	}
-	if delay > 0 {
-		time.Sleep(delay)
-	}
-	_, err := upstream.Write(part2)
-	return err
+	return core.ForwardInitial(clientReader, clientConn, upstream, delay)
 }
 
 func relay(clientReader io.Reader, client, upstream net.Conn) {
-	_ = client.SetDeadline(time.Time{})
-	_ = upstream.SetDeadline(time.Time{})
-
-	const idleTimeout = 300 * time.Second
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		copyWithIdleTimeout(upstream, clientReader, client, idleTimeout)
-		closeWrite(upstream)
-	}()
-
-	go func() {
-		defer wg.Done()
-		copyWithIdleTimeout(client, upstream, upstream, idleTimeout)
-		closeWrite(client)
-	}()
-
-	wg.Wait()
-}
-
-func copyWithIdleTimeout(dst io.Writer, src io.Reader, srcConn net.Conn, timeout time.Duration) {
-	buf := make([]byte, 32*1024)
-	for {
-		if srcConn != nil {
-			_ = srcConn.SetReadDeadline(time.Now().Add(timeout))
-		}
-		n, err := src.Read(buf)
-		if n > 0 {
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-func closeWrite(conn net.Conn) {
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
-	} else {
-		_ = conn.Close()
-	}
+	core.Relay(clientReader, client, upstream)
 }
 
 func readLineLimited(r *bufio.Reader, maxLen int) (string, error) {
@@ -1123,24 +969,7 @@ func (s *Server) dialAttempt(ctx context.Context, ip string, port int) (net.Conn
 }
 
 func filterGlobalIPv4(ips []string) []string {
-	out := make([]string, 0, len(ips))
-	seen := make(map[string]struct{}, len(ips))
-	for _, raw := range ips {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil {
-			continue
-		}
-		addr = addr.Unmap()
-		if !addr.Is4() || !IsGlobalIP(addr) {
-			continue
-		}
-		ip := addr.String()
-		if _, ok := seen[ip]; !ok {
-			seen[ip] = struct{}{}
-			out = append(out, ip)
-		}
-	}
-	return out
+	return core.FilterGlobalIPv4(ips)
 }
 
 func reorderFirst(ips []string, first string) []string {
@@ -1344,145 +1173,15 @@ func (s *Server) resolveTCPDNS(ctx context.Context, host string) ([]string, erro
 }
 
 func (s *Server) querySingleTCPDNS(ctx context.Context, serverAddr string, qid uint16, packet []byte) ([]string, uint32, error) {
-	dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	conn, err := s.dialFunc(dCtx, "tcp", serverAddr)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-	frame := make([]byte, 2+len(packet))
-	binary.BigEndian.PutUint16(frame[:2], uint16(len(packet)))
-	copy(frame[2:], packet)
-	if _, err := conn.Write(frame); err != nil {
-		return nil, 0, err
-	}
-
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return nil, 0, err
-	}
-	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if respLen < 12 || respLen > 65535 {
-		return nil, 0, errors.New("invalid DNS response length")
-	}
-	reply := make([]byte, respLen)
-	if _, err := io.ReadFull(conn, reply); err != nil {
-		return nil, 0, err
-	}
-	return parseDNSResponse(reply, qid)
+	return core.QueryTCPDNS(ctx, s.dialFunc, serverAddr, qid, packet)
 }
 
 func buildDNSQuery(qid uint16, host string) ([]byte, error) {
-	labels := strings.Split(host, ".")
-	var question []byte
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
-			return nil, fmt.Errorf("invalid domain label: %q", label)
-		}
-		question = append(question, byte(len(label)))
-		question = append(question, []byte(label)...)
-	}
-	question = append(question, 0x00, 0x00, 0x01, 0x00, 0x01) // QTYPE=A, QCLASS=IN
-
-	packet := make([]byte, 12+len(question))
-	binary.BigEndian.PutUint16(packet[0:2], qid)
-	binary.BigEndian.PutUint16(packet[2:4], 0x0100) // RD=1
-	binary.BigEndian.PutUint16(packet[4:6], 1)      // QDCOUNT=1
-	copy(packet[12:], question)
-	return packet, nil
-}
-
-func skipDNSName(data []byte, pos int) (int, error) {
-	for {
-		if pos >= len(data) {
-			return 0, errors.New("truncated DNS name")
-		}
-		size := int(data[pos])
-		if size&0xc0 == 0xc0 {
-			if pos+2 > len(data) {
-				return 0, errors.New("truncated DNS compression pointer")
-			}
-			return pos + 2, nil
-		}
-		pos++
-		if size == 0 {
-			return pos, nil
-		}
-		pos += size
-		if pos > len(data) {
-			return 0, errors.New("truncated DNS label")
-		}
-	}
+	return core.BuildDNSQuery(qid, host)
 }
 
 func parseDNSResponse(reply []byte, expectedQID uint16) ([]string, uint32, error) {
-	if len(reply) < 12 {
-		return nil, 0, errors.New("short DNS reply")
-	}
-	ident := binary.BigEndian.Uint16(reply[0:2])
-	flags := binary.BigEndian.Uint16(reply[2:4])
-	qd := int(binary.BigEndian.Uint16(reply[4:6]))
-	an := int(binary.BigEndian.Uint16(reply[6:8]))
-	if ident != expectedQID || (flags&0x000f) != 0 {
-		return nil, 0, errors.New("DNS response error")
-	}
-
-	pos := 12
-	var err error
-	for i := 0; i < qd; i++ {
-		pos, err = skipDNSName(reply, pos)
-		if err != nil {
-			return nil, 0, err
-		}
-		pos += 4
-		if pos > len(reply) {
-			return nil, 0, errors.New("truncated DNS question")
-		}
-	}
-
-	var ips []string
-	seen := make(map[string]struct{})
-	var minTTL uint32 = 300
-	for i := 0; i < an; i++ {
-		pos, err = skipDNSName(reply, pos)
-		if err != nil {
-			return nil, 0, err
-		}
-		if pos+10 > len(reply) {
-			return nil, 0, errors.New("truncated DNS answer header")
-		}
-		rtype := binary.BigEndian.Uint16(reply[pos : pos+2])
-		rclass := binary.BigEndian.Uint16(reply[pos+2 : pos+4])
-		rttl := binary.BigEndian.Uint32(reply[pos+4 : pos+8])
-		rdlen := int(binary.BigEndian.Uint16(reply[pos+8 : pos+10]))
-		pos += 10
-		if pos+rdlen > len(reply) {
-			return nil, 0, errors.New("truncated DNS rdata")
-		}
-		rdata := reply[pos : pos+rdlen]
-		pos += rdlen
-		if rtype == 1 && rclass == 1 && rdlen == 4 {
-			addr := netip.AddrFrom4([4]byte{rdata[0], rdata[1], rdata[2], rdata[3]})
-			if IsGlobalIP(addr) {
-				ip := addr.String()
-				if _, ok := seen[ip]; !ok {
-					seen[ip] = struct{}{}
-					ips = append(ips, ip)
-				}
-				if rttl < minTTL {
-					minTTL = rttl
-				}
-			}
-		}
-	}
-	if len(ips) == 0 {
-		return nil, 0, errors.New("DNS no public IPv4 address")
-	}
-	return ips, minTTL, nil
+	return core.ParseDNSResponse(reply, expectedQID)
 }
 
 // ConnectivityResult summarizes an end-to-end probe through the local SOCKS5 proxy.
@@ -1574,12 +1273,5 @@ func TestConnectivity(ctx context.Context, port int) ConnectivityResult {
 }
 
 func tlsVersionName(v uint16) string {
-	switch v {
-	case tls.VersionTLS13:
-		return "TLS 1.3"
-	case tls.VersionTLS12:
-		return "TLS 1.2"
-	default:
-		return fmt.Sprintf("TLS 0x%04x", v)
-	}
+	return core.TLSVersionName(v)
 }

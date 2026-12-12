@@ -1,4 +1,4 @@
-name: Build and Release Desktop App
+name: Build and Release Apps (macOS / Windows / Android)
 
 on:
   push:
@@ -36,9 +36,17 @@ jobs:
           go-version-file: desktop/go.mod
           cache-dependency-path: desktop/go.sum
 
-      - name: Run Go proxy tests
+      - name: Run Go shared core tests
+        working-directory: core
+        run: go vet ./... && go test -v ./...
+
+      - name: Run Go desktop proxy tests
         working-directory: desktop
-        run: go test -v ./internal/...
+        run: go vet ./internal/... && go test -v ./internal/...
+
+      - name: Run Go Android TUN core tests
+        working-directory: android/core
+        run: go vet ./... && go test -v -race ./...
 
   build-macos:
     name: Build macOS (Universal)
@@ -110,9 +118,75 @@ jobs:
           name: UU-HDU-Fix-windows
           path: desktop/build/bin/dist/*
 
+  build-android:
+    name: Build Android (APK)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: android/core/go.mod
+          cache-dependency-path: android/core/go.sum
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install gomobile and build uucore.aar
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261210021432-8278c22f72ca
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
+          ./android/scripts/build_core.sh
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Android APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_FILE="$(mktemp)"
+            trap 'rm -f "$KEYSTORE_FILE"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          fi
+          gradle assembleRelease --no-daemon
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/UU-HDU-Fix-android.apk
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: UU-HDU-Fix-android
+          path: android/dist/*
+
   release:
     name: Publish GitHub Release
-    needs: [build-macos, build-windows]
+    needs: [build-macos, build-windows, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     container: node:22-bookworm
@@ -132,14 +206,15 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## UU 连接助手（杭州电子科技大学校园网 UU 远程修复桌面版）
+            ## UU 连接助手（杭州电子科技大学校园网 UU 远程修复）
 
             - **macOS（Apple Silicon & Intel 通用）**：下载 `UU-HDU-Fix-macos-universal.dmg`（或 `.zip`）拖入应用程序或直接双击运行。
               > 首次打开如提示“无法验证开发者/已损坏”，请在终端执行：`xattr -cr /Applications/UU-HDU-Fix.app`
             - **Windows（64 位绿色单文件）**：下载 `UU-HDU-Fix-windows-amd64.exe` 直接双击运行（或下载 `.zip` 解压后运行）。
               > 如弹出 SmartScreen 提示，点击“更多信息 → 仍要运行”即可。
+            - **Android（免 Root / 免应用内代理设置）**：下载 `UU-HDU-Fix-android.apk` 直接安装，选择 UU 远程应用并点击“启动修复”（通过本机分应用 VPN 仅接管 UU 远程流量，不影响其他 App）。
 
             ### 使用提示
-            - 启动后在 UU 远程设置中配置 SOCKS5 代理 `127.0.0.1:17891`（模式选择“手动设置”）。
-            - 点击窗口关闭按钮（×）后程序会隐藏到后台继续运行，可通过 macOS 顶部菜单栏 / Dock 图标或 Windows 右下角系统托盘重新打开窗口或彻底退出。
+            - **桌面端**：启动后在 UU 远程设置中配置 SOCKS5 代理 `127.0.0.1:17891`（模式选择“手动设置”）；点击关闭按钮（×）后程序会隐藏到后台继续运行。
+            - **安卓端**：无需在 UU 远程内配置代理，授权本地 VPN 后一键启动即可，支持下拉状态栏快捷开关。
           files: release-assets/*
