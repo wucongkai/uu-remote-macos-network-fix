@@ -550,10 +550,14 @@ func TestTCPDNSAndConcurrentStopSafety(t *testing.T) {
 	tun := newPairedTUN(t)
 	defer tun.close()
 
+	var statsCalls atomic.Int32
 	eng := NewEngine(Options{
 		DNSServers:        []string{dnsAddr},
 		DisableSplitDelay: true,
 		DialFunc:          (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		OnStats: func(Stats) {
+			statsCalls.Add(1)
+		},
 	})
 	if err := eng.StartWithEndpoint(tun.engineEP, nil); err != nil {
 		t.Fatalf("StartWithEndpoint: %v", err)
@@ -610,5 +614,8 @@ func TestTCPDNSAndConcurrentStopSafety(t *testing.T) {
 	}
 	if time.Since(stopStart) > 2*time.Second {
 		t.Fatalf("Engine.Stop hung for %v with idle DNS connection", time.Since(stopStart))
+	}
+	if statsCalls.Load() < 2 {
+		t.Fatalf("expected OnStats callback on start and stop, got %d", statsCalls.Load())
 	}
 }

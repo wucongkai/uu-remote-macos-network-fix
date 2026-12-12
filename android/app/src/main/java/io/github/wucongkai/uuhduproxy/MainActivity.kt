@@ -67,10 +67,11 @@ class MainActivity : AppCompatActivity(), AppState.Listener {
 
         val rootView = findViewById<View>(R.id.rootScrollView)
         ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
+        ViewCompat.requestApplyInsets(rootView)
 
         bindViews()
         ensureDefaultTargetApp()

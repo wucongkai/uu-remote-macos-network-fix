@@ -169,8 +169,8 @@ func (e *Engine) addWorker() bool {
 // StartWithEndpoint starts the netstack over any gVisor LinkEndpoint (used directly in offline tests).
 func (e *Engine) StartWithEndpoint(ep stack.LinkEndpoint, cleanup func()) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.running {
+		e.mu.Unlock()
 		return errors.New("tunnel already running")
 	}
 
@@ -193,16 +193,19 @@ func (e *Engine) StartWithEndpoint(ep stack.LinkEndpoint, cleanup func()) error 
 
 	if err := stk.CreateNIC(defaultNICID, ep); err != nil {
 		stk.Close()
+		e.mu.Unlock()
 		return fmt.Errorf("create netstack NIC: %v", err)
 	}
 
 	// Promiscuous + spoofing allows accepting and replying for arbitrary destination IPs.
 	if err := stk.SetPromiscuousMode(defaultNICID, true); err != nil {
 		stk.Close()
+		e.mu.Unlock()
 		return fmt.Errorf("enable promiscuous mode: %v", err)
 	}
 	if err := stk.SetSpoofing(defaultNICID, true); err != nil {
 		stk.Close()
+		e.mu.Unlock()
 		return fmt.Errorf("enable spoofing: %v", err)
 	}
 
@@ -227,6 +230,7 @@ func (e *Engine) StartWithEndpoint(ep stack.LinkEndpoint, cleanup func()) error 
 		return e.handleUDPForward(r, stopCh)
 	})
 	stk.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+	e.mu.Unlock()
 
 	e.log.Info("UU 安卓修复引擎已启动（TCP DNS + 首包 TLS 拆包 + UDP P2P）")
 	e.notifyStats()
