@@ -66,10 +66,16 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
-type failedIPMapping struct {
+// ipHostMapping records which allowed domain an IP was resolved from, so a
+// client-supplied literal IP can fail over through that domain when the node
+// itself is unreachable.
+type ipHostMapping struct {
 	host      string
 	expiresAt time.Time
 }
+
+// ipHostTTL bounds how long a learned IP-to-domain mapping is reused.
+const ipHostTTL = 5 * time.Minute
 
 var (
 	errDNSFailed   = errors.New("DNS resolution failed")
@@ -101,7 +107,8 @@ type Server struct {
 	dnsMu        sync.Mutex
 	dnsCache     map[string]dnsCacheEntry
 	badIPs       map[string]time.Time
-	failedIPHost map[string]failedIPMapping
+	failedIPHost map[string]ipHostMapping
+	ipHosts      map[string]ipHostMapping
 
 	enableP2P   atomic.Bool
 	activeConns atomic.Int64
@@ -133,7 +140,8 @@ func NewServer(log Logger) *Server {
 		dialFunc:       dialer.DialContext,
 		dnsCache:       make(map[string]dnsCacheEntry),
 		badIPs:         make(map[string]time.Time),
-		failedIPHost:   make(map[string]failedIPMapping),
+		failedIPHost:   make(map[string]ipHostMapping),
+		ipHosts:        make(map[string]ipHostMapping),
 	}
 	s.resolveFn = s.resolveTCPDNS
 	s.fallbackResolveFn = s.resolveSystemDNS
@@ -835,6 +843,18 @@ func (s *Server) dialUpstream(ctx context.Context, host string, port int, enable
 		}
 		conn, derr := s.dialAttempt(ctx, ip, port)
 		if derr != nil {
+			// The client resolved the domain itself (campus DNS / HTTPDNS) and handed us a
+			// literal IP. If that node is unreachable, retry through the allowed domain that
+			// this IP was learned from so the normal multi-IP failover applies. Cancelled or
+			// timed-out attempts say nothing about node health, so they never trigger this.
+			if port == 443 && ctx.Err() == nil {
+				if learnedHost, ok := s.lookupIPHost(ip); ok {
+					s.log.Info("字面 IP 不可达，按已知域名回退连接 ip=%s host=%s", ip, learnedHost)
+					s.markBadIP(ip, learnedHost)
+					return s.dialUpstream(ctx, learnedHost, port, false)
+				}
+				s.log.Info("字面 IP 不可达且无已知域名映射 ip=%s", ip)
+			}
 			return nil, "", derr
 		}
 		return conn, ip, nil
@@ -997,6 +1017,7 @@ func (s *Server) cacheHostIPs(host string, ips []string, ttl uint32) {
 		expiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
 	}
 	s.dnsMu.Unlock()
+	s.learnIPHosts(host, copied)
 }
 
 func (s *Server) promoteCachedIP(host, ip string) {
@@ -1038,9 +1059,9 @@ func (s *Server) markBadIP(ip, host string) {
 	s.badIPs[ip] = exp
 	if host != "" && AllowedHost(host) {
 		if s.failedIPHost == nil {
-			s.failedIPHost = make(map[string]failedIPMapping)
+			s.failedIPHost = make(map[string]ipHostMapping)
 		}
-		s.failedIPHost[ip] = failedIPMapping{host: host, expiresAt: exp}
+		s.failedIPHost[ip] = ipHostMapping{host: host, expiresAt: exp}
 	}
 	s.dnsMu.Unlock()
 }
@@ -1053,15 +1074,39 @@ func (s *Server) clearBadIP(ip string) {
 }
 
 func (s *Server) lookupFailedIPHost(ip string) (string, bool) {
+	return s.lookupIPMapping(s.failedIPHost, ip)
+}
+
+// learnIPHosts remembers the allowed domain an IPv4 answer set belongs to.
+func (s *Server) learnIPHosts(host string, ips []string) {
+	if !AllowedHost(host) {
+		return
+	}
+	exp := time.Now().Add(ipHostTTL)
+	s.dnsMu.Lock()
+	if s.ipHosts == nil {
+		s.ipHosts = make(map[string]ipHostMapping)
+	}
+	for _, ip := range ips {
+		s.ipHosts[ip] = ipHostMapping{host: host, expiresAt: exp}
+	}
+	s.dnsMu.Unlock()
+}
+
+func (s *Server) lookupIPHost(ip string) (string, bool) {
+	return s.lookupIPMapping(s.ipHosts, ip)
+}
+
+func (s *Server) lookupIPMapping(store map[string]ipHostMapping, ip string) (string, bool) {
 	now := time.Now()
 	s.dnsMu.Lock()
 	defer s.dnsMu.Unlock()
-	m, ok := s.failedIPHost[ip]
+	m, ok := store[ip]
 	if !ok {
 		return "", false
 	}
 	if !m.expiresAt.After(now) {
-		delete(s.failedIPHost, ip)
+		delete(store, ip)
 		return "", false
 	}
 	return m.host, true
@@ -1106,6 +1151,7 @@ func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, e
 						collected = append(collected, ips...)
 						good, _ := s.partitionGoodBad(filterGlobalIPv4(collected))
 						if len(good) > 0 {
+							s.learnIPHosts(host, good)
 							return good, nil
 						}
 					} else {
@@ -1137,6 +1183,7 @@ func (s *Server) resolveSystemDNS(ctx context.Context, host string) ([]string, e
 		}
 		return nil, errors.New("fallback DNS no public IPv4 address")
 	}
+	s.learnIPHosts(host, out)
 	return out, nil
 }
 

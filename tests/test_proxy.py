@@ -14,6 +14,7 @@ class ProxyTests(unittest.TestCase):
         proxy.CACHE.clear()
         proxy.BAD_IPS.clear()
         proxy.FAILED_IP_HOST.clear()
+        proxy.IP_HOSTS.clear()
 
     def test_clienthello_record_split_preserves_handshake(self):
         context = ssl.create_default_context()
@@ -136,6 +137,48 @@ class ProxyTests(unittest.TestCase):
             self.assertIs(conn2, sentinel)
             self.assertEqual(ip2, "124.160.141.98")
             self.assertEqual(dialed, [("124.160.141.98", 443)])
+
+    def test_dial_upstream_literal_ip_falls_back_to_learned_host(self):
+        proxy.CACHE.clear()
+        proxy.learn_ip_hosts("api.nrd.nie.163.com", ["123.58.184.232", "112.13.123.98"])
+        proxy.CACHE["api.nrd.nie.163.com"] = (
+            ["123.58.184.232", "112.13.123.98"],
+            proxy.time.monotonic() + 120,
+        )
+        dialed = []
+        sentinel = object()
+
+        def fake_connect(addr, timeout=3):
+            dialed.append(addr)
+            if addr == ("123.58.184.232", 443):
+                raise TimeoutError("timed out")
+            return sentinel
+
+        with patch.object(proxy.socket, "create_connection", side_effect=fake_connect), \
+             patch.object(proxy, "resolve", side_effect=lambda h: list(proxy.CACHE[h][0])):
+            conn, ip = proxy.dial_upstream("123.58.184.232", 443)
+            self.assertIs(conn, sentinel)
+            self.assertEqual(ip, "112.13.123.98")
+            self.assertEqual(dialed, [("123.58.184.232", 443), ("112.13.123.98", 443)])
+            self.assertIn("123.58.184.232", proxy.BAD_IPS)
+            self.assertEqual(proxy.FAILED_IP_HOST["123.58.184.232"][0], "api.nrd.nie.163.com")
+
+    def test_literal_ip_without_learned_host_keeps_original_error(self):
+        proxy.CACHE.clear()
+        with patch.object(proxy.socket, "create_connection", side_effect=TimeoutError("timed out")) as dial:
+            with self.assertRaises(OSError):
+                proxy.dial_upstream("123.58.184.232", 443)
+            self.assertEqual(dial.call_count, 1)
+        self.assertNotIn("123.58.184.232", proxy.FAILED_IP_HOST)
+
+    def test_literal_ip_non_443_is_not_redirected(self):
+        proxy.CACHE.clear()
+        proxy.learn_ip_hosts("api.nrd.nie.163.com", ["123.58.184.232"])
+        with patch.object(proxy.socket, "create_connection", side_effect=TimeoutError("timed out")) as dial:
+            with self.assertRaises(OSError):
+                proxy.dial_upstream("123.58.184.232", 3544)
+            self.assertEqual(dial.call_args[0][0], ("123.58.184.232", 3544))
+            self.assertEqual(dial.call_count, 1)
 
     def test_dial_upstream_falls_back_when_tcp_dns_fails_and_filters_private_ips(self):
         proxy.CACHE.clear()
