@@ -12,7 +12,7 @@ import (
 )
 
 // CoreVersion identifies the embedded Android Go tunnel core version.
-const CoreVersion = "0.1.10"
+const CoreVersion = "0.1.11"
 
 // Protector protects outbound sockets from looping back into Android's VpnService TUN.
 // Uses int32 so gomobile binds directly to Java/Kotlin int (matching VpnService.protect).

@@ -113,7 +113,7 @@ class MainActivity : AppCompatActivity(), AppState.Listener {
         logTextView = findViewById(R.id.logTextView)
 
         logTextView.movementMethod = ScrollingMovementMethod()
-        val coreVer = runCatching { Uucore.version() }.getOrDefault("0.1.10")
+        val coreVer = runCatching { Uucore.version() }.getOrDefault("0.1.11")
         versionText.text = "v$coreVer"
     }
 
