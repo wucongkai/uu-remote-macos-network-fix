@@ -494,6 +494,70 @@ func TestDialUpstreamSkipsDuplicateFallbackIPAndRejectsLiteralPrivateIP(t *testi
 	}
 }
 
+func TestDialUpstreamLiteralIPFallsBackToLearnedHost(t *testing.T) {
+	srv := NewServer(nil)
+	srv.attemptTimeout = time.Second
+	srv.resolveFn = func(ctx context.Context, host string) ([]string, error) {
+		if host != "api.nrd.nie.163.com" {
+			return nil, errors.New("unexpected host: " + host)
+		}
+		return []string{"123.58.184.232", "60.188.233.97"}, nil
+	}
+	srv.fallbackResolveFn = func(ctx context.Context, host string) ([]string, error) {
+		return nil, errors.New("system DNS must not be consulted")
+	}
+	// Simulates an earlier TCP DNS answer for the UU domain.
+	srv.learnIPHosts("api.nrd.nie.163.com", []string{"123.58.184.232", "60.188.233.97"})
+
+	var dialed []string
+	srv.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if strings.HasPrefix(addr, "123.58.184.232:") {
+			return nil, errors.New("i/o timeout")
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	// UU 4.51 resolves DNS itself and hands the proxy a literal IPv4.
+	conn, ip, err := srv.dialUpstream(context.Background(), "123.58.184.232", 443, false)
+	if err != nil {
+		t.Fatalf("literal IP failover failed: %v", err)
+	}
+	_ = conn.Close()
+	if ip != "60.188.233.97" {
+		t.Fatalf("got ip=%s, want 60.188.233.97", ip)
+	}
+	if len(dialed) != 2 || dialed[0] != "123.58.184.232:443" || dialed[1] != "60.188.233.97:443" {
+		t.Fatalf("unexpected dials: %v", dialed)
+	}
+	if host, ok := srv.lookupFailedIPHost("123.58.184.232"); !ok || host != "api.nrd.nie.163.com" {
+		t.Fatalf("unreachable literal IP should be cooled down with its host, got host=%q ok=%v", host, ok)
+	}
+
+	// Non-443 literal targets keep their original reachability rules.
+	if _, _, err := srv.dialUpstream(context.Background(), "123.58.184.232", 8443, false); err == nil {
+		t.Fatal("non-443 literal IP must not be redirected through an allowed domain")
+	}
+}
+
+func TestDialUpstreamLiteralIPWithoutLearnedHostKeepsOriginalError(t *testing.T) {
+	srv := NewServer(nil)
+	srv.attemptTimeout = time.Second
+	srv.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, errors.New("i/o timeout")
+	}
+
+	// No earlier TCP DNS answer exists, so the literal IP has nothing to fall back to.
+	if _, _, err := srv.dialUpstream(context.Background(), "123.58.184.232", 443, false); err == nil {
+		t.Fatal("expected the original dial error when no host mapping is known")
+	}
+	if _, ok := srv.lookupFailedIPHost("123.58.184.232"); ok {
+		t.Fatal("no cooldown/host mapping should be recorded without a learned host")
+	}
+}
+
 func TestSOCKS5ErrorCodesDistinguishDNSAndDialFailure(t *testing.T) {
 	runCase := func(name string, resolveErr bool, wantCode byte) {
 		t.Helper()

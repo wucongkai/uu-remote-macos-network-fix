@@ -8,7 +8,9 @@ DNS_SERVERS=('223.5.5.5','210.32.32.1','210.32.32.10','119.29.29.29')
 CACHE={}
 BAD_IPS={}
 FAILED_IP_HOST={}
+IP_HOSTS={}
 BAD_IP_TTL=300
+IP_HOST_TTL=300
 LOCK=threading.Lock()
 
 def recv_exact(sock,n):
@@ -87,15 +89,27 @@ def clear_bad_ip(ip):
   BAD_IPS.pop(ip,None)
   FAILED_IP_HOST.pop(ip,None)
 
-def lookup_failed_ip_host(ip):
+def learn_ip_hosts(host,ips):
+ if not allowed(host):return
+ exp=time.monotonic()+IP_HOST_TTL
+ with LOCK:
+  for ip in ips:IP_HOSTS[ip]=(host,exp)
+
+def lookup_ip_host(ip):
+ return _lookup_ip_mapping(IP_HOSTS,ip)
+
+def _lookup_ip_mapping(store,ip):
  now=time.monotonic()
  with LOCK:
-  saved=FAILED_IP_HOST.get(ip)
+  saved=store.get(ip)
   if not saved:return None
   if saved[1]<=now:
-   FAILED_IP_HOST.pop(ip,None)
+   store.pop(ip,None)
    return None
   return saved[0]
+
+def lookup_failed_ip_host(ip):
+ return _lookup_ip_mapping(FAILED_IP_HOST,ip)
 
 def partition_good_bad(ips):
  now=time.monotonic();good=[];bad=[]
@@ -115,7 +129,9 @@ def resolve_system(host,timeout=2.0):
    ips,_=query_tcp_dns_server(server,host,timeout=min(1.5,timeout))
    collected.extend(ips)
    good,_=partition_good_bad(filter_global_ipv4(collected))
-   if good:return good
+   if good:
+    learn_ip_hosts(host,good)
+    return good
   except (OSError,ValueError,IndexError,struct.error) as e:last_err=e
  result=[];err=[]
  def worker():
@@ -129,17 +145,21 @@ def resolve_system(host,timeout=2.0):
  elif err:last_err=err[0]
  ips=filter_global_ipv4(collected)
  if not ips:raise last_err or OSError('fallback DNS no public IPv4 address')
+ learn_ip_hosts(host,ips)
  return ips
 
 def resolve(host):
  now=time.monotonic()
  with LOCK:
   saved=CACHE.get(host)
-  if saved and saved[1]>now and saved[0]:return list(saved[0])
+ if saved and saved[1]>now and saved[0]:
+  learn_ip_hosts(host,saved[0])
+  return list(saved[0])
  last=None
  for server in DNS_SERVERS:
   try:
    ips,ttl=query_tcp_dns_server(server,host,timeout=3)
+   learn_ip_hosts(host,ips)
    with LOCK:CACHE[host]=(list(ips),now+max(10,min(300,ttl)))
    return ips
   except (OSError,ValueError,IndexError,struct.error) as e:last=e
@@ -159,7 +179,22 @@ def dial_upstream(host,port,enable_p2p=False):
    if mapped_host:
     logging.info('literal IP hit failed node, redirecting via host=%s ip=%s',mapped_host,ip)
     return dial_upstream(mapped_host,port,enable_p2p=False)
-  return socket.create_connection((ip,port),timeout=3),ip
+  try:
+   return socket.create_connection((ip,port),timeout=3),ip
+  except OSError:
+   # The client resolved the domain itself (e.g. campus DNS) and handed us a
+   # literal IP. If that node is unreachable, retry through the whitelisted
+   # domain learned from earlier TCP DNS answers so multi-IP failover applies.
+   # Only 443 is redirected: other ports keep their original reachability rules.
+   if port!=443:
+    raise
+   learned=lookup_ip_host(ip)
+   if not learned or not allowed(learned):
+    logging.info('literal IP unreachable without known host mapping ip=%s',ip)
+    raise
+   logging.info('literal IP unreachable, retrying via learned host=%s ip=%s',learned,ip)
+   mark_bad_ip(ip,learned)
+   return dial_upstream(learned,port,enable_p2p=False)
  deadline=time.monotonic()+12.0
  primary_deadline=time.monotonic()+6.0
  tried=set();deferred_bad=[];last_err=None;dns_err=None
